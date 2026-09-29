@@ -46,7 +46,9 @@ from .policy import (
 
 from .engine import HybridInferenceEngine, HybridInferenceResult
 from .graph_decode import CudaGraphDecodeSession, GraphDecodeResult
+from .dspark_session import DSparkSpecDecodeSession, GraphDSparkSpecDecodeSession
 from .spec_decode import (
+    CausalMTPDrafter,
     DSparkDrafter,
     NullDrafter,
     PromptLookupDrafter,
@@ -261,8 +263,11 @@ __all__ = [
     "DeployedModelInstance",
     "DeploymentExecutionReport",
     "StandaloneDeployLoader",
+    "CausalMTPDrafter",
     "DSparkDrafter",
     "NullDrafter",
     "PromptLookupDrafter",
     "SpecDecodeSession",
+    "DSparkSpecDecodeSession",
+    "GraphDSparkSpecDecodeSession",
 ]

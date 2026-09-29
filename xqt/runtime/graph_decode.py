@@ -47,6 +47,21 @@ import torch.nn.functional as F
 from torch import nn
 
 from xqt.core.errors import XQTBackendError
+from xqt.contracts.kv_cache_quant import KvCacheQuantizationSpec
+from xqt.kernels.ops.quantization.hyquant import (
+    identify_vertical_line_tokens,
+    partition_kv_hyquant,
+)
+from xqt.kernels.ops.quantization.oscar import (
+    hadamard_matrix,
+    oscar_quantize_int4_packed,
+    oscar_rotate,
+    oscar_unrotate,
+)
+from xqt.kernels.ops._impl.cuda.hyquant_decode_sm89 import (
+    hyquant_decode_attention_cuda,
+    native_hyquant_available,
+)
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,12 @@ def _validate_model(model: nn.Module) -> tuple[int, int, int, int, int]:
             "CudaGraphDecodeSession requires num_hidden_layers, "
             "num_attention_heads, num_key_value_heads and hidden_size in config"
         ) from exc
+    if layers <= 0 or heads <= 0 or kv_heads <= 0:
+        raise XQTBackendError("model layer and attention head counts must be positive")
+    if heads % kv_heads != 0:
+        raise XQTBackendError(
+            "num_attention_heads must be divisible by num_key_value_heads for GQA"
+        )
     if hidden % heads != 0:
         raise XQTBackendError("hidden_size must be divisible by num_attention_heads")
     return layers, heads, kv_heads, hidden // heads, hidden
@@ -323,20 +344,31 @@ class CudaGraphDecodeSession:
         lm_head: nn.Module | None = None,
         attention_splits: int = 16,
         attention_impl: str = "simt",
+        attention_valid_budget: int | None = None,
         prefill_attention_impl: str = "sdpa",
         int8_activations: bool = False,
         readback_chunk: int = 16,
         int8_prefill: bool = False,
         min_int8_prefill_rows: int = 256,
         kv_quant: str = "none",
+        hyquant_window_size: int = 128,
+        hyquant_top_ratio: float = 0.05,
+        hyquant_staging_size: int = 128,
         capture_layer_ids: Sequence[int] | None = None,
     ) -> None:
         if not torch.cuda.is_available():
             raise XQTBackendError("CudaGraphDecodeSession requires CUDA")
         if max_cache_len < 1:
             raise ValueError("max_cache_len must be positive")
-        if kv_quant not in {"none", "int8", "int4"}:
-            raise ValueError("kv_quant must be 'none', 'int8', or 'int4'")
+        kv_quant_norm = str(kv_quant).strip().lower()
+        if kv_quant_norm == "oscar_int4":
+            kv_quant_norm = "oscar"
+        valid_kv_quant = {"none", "int8", "int4", "oscar", "hyquant", "hyquant_oscar"}
+        if kv_quant_norm not in valid_kv_quant:
+            raise ValueError(
+                f"kv_quant must be one of {valid_kv_quant}, got {kv_quant!r}"
+            )
+        kv_quant = kv_quant_norm
         try:
             from xqt.kernels.ops._impl.triton.decode_kernels import (
                 decode_attention_forward_triton,
@@ -356,10 +388,26 @@ class CudaGraphDecodeSession:
                 quantize_int8_rowwise_triton,
             )
             from xqt.kernels.ops._impl.triton.pointwise import fused_swiglu_triton
+            from xqt.kernels.ops._impl.triton.hyquant_kernels import (
+                hyquant_decode_attention_triton,
+            )
+            from xqt.kernels.ops._impl.cuda.hyquant_decode_sm89 import (
+                hyquant_decode_attention_cuda,
+                native_hyquant_available,
+            )
+            from xqt.kernels.ops.quantization.hyquant import (
+                identify_vertical_line_tokens,
+                partition_kv_hyquant,
+            )
+            from xqt.kernels.ops.quantization.oscar import (
+                oscar_quantize_int4_packed,
+                oscar_rotate,
+                oscar_unrotate,
+            )
         except Exception as exc:
             raise XQTBackendError(
-                "CudaGraphDecodeSession requires the Triton decode and INT8 "
-                "quantization kernels (triton must be importable)"
+                "CudaGraphDecodeSession requires the Triton decode, OScaR, and HyQuant "
+                "kernels (triton must be importable)"
             ) from exc
 
         layers, heads, kv_heads, head_dim, hidden = _validate_model(model)
@@ -371,17 +419,42 @@ class CudaGraphDecodeSession:
         self.head_dim = head_dim
         self.hidden_size = hidden
         self._kv_quant = kv_quant
-        if kv_quant != "none" and attention_impl != "tc":
-            # Quantized KV cache defaults to TC kernel for optimal throughput
+        self.hyquant_window_size = int(hyquant_window_size)
+        self.hyquant_top_ratio = float(hyquant_top_ratio)
+        self.hyquant_staging_size = int(hyquant_staging_size)
+        if self.hyquant_window_size <= 0:
+            raise ValueError("hyquant_window_size must be positive")
+        if not 0.0 < self.hyquant_top_ratio <= 1.0:
+            raise ValueError("hyquant_top_ratio must be in (0, 1]")
+        if self.hyquant_staging_size <= 0:
+            raise ValueError("hyquant_staging_size must be positive")
+        self.kv_cache_quantization_spec = (
+            None
+            if kv_quant == "none"
+            else KvCacheQuantizationSpec.for_graph_decode(
+                kv_quant,
+                window_size=self.hyquant_window_size,
+                top_ratio=self.hyquant_top_ratio,
+                staging_size=self.hyquant_staging_size,
+            )
+        )
+        self._use_hyquant_cuda = (
+            kv_quant in {"hyquant", "hyquant_oscar"}
+            and attention_impl in {"cuda", "cuda_hyquant"}
+        )
+
+        if kv_quant != "none" and attention_impl not in {"tc", "cuda", "cuda_hyquant"}:
+            # Quantized KV cache defaults to TC/CUDA kernel for optimal throughput
             attention_impl = "tc"
-        if attention_impl not in {"simt", "tc"}:
-            raise ValueError("attention_impl must be 'simt' or 'tc'")
+        if attention_impl not in {"simt", "tc", "cuda", "cuda_hyquant"}:
+            raise ValueError("attention_impl must be 'simt', 'tc', or 'cuda'")
         self._attention_impl = attention_impl
         self._decode_attention = (
             decode_attention_forward_triton_tc
-            if attention_impl == "tc"
+            if attention_impl in {"tc", "cuda", "cuda_hyquant"}
             else decode_attention_forward_triton
         )
+        self._hyquant_decode_attention = hyquant_decode_attention_triton
         if prefill_attention_impl not in {"sdpa", "triton", "tilelang"}:
             raise ValueError(
                 "prefill_attention_impl must be 'sdpa', 'triton' or 'tilelang'"
@@ -404,6 +477,19 @@ class CudaGraphDecodeSession:
         self._attention_splits = int(attention_splits)
         if self._attention_splits < 1:
             raise ValueError("attention_splits must be positive")
+        # Declared ceiling on the valid length this session will verify. It lets the
+        # verifier attention pick a narrower exact tile (see ``rows_attention_tile``);
+        # ``None`` means "the cache capacity", the historical behaviour. The verifier
+        # enforces the declaration host-side: past the budget the tile would be
+        # narrower than the split and the reduction would silently regroup.
+        if attention_valid_budget is None:
+            self._attention_valid_budget = None
+        else:
+            self._attention_valid_budget = int(attention_valid_budget)
+            if not 1 <= self._attention_valid_budget <= self.max_cache_len:
+                raise ValueError(
+                    "attention_valid_budget must lie in [1, max_cache_len]"
+                )
         self._readback_chunk = int(readback_chunk)
         if self._readback_chunk < 1:
             raise ValueError("readback_chunk must be positive")
@@ -415,8 +501,11 @@ class CudaGraphDecodeSession:
 
         dtype = next(model.parameters()).dtype
         self.hadamard_h: torch.Tensor | None = None
-        if kv_quant == "int4":
+        if kv_quant in {"int4", "oscar", "hyquant_oscar"}:
             self.hadamard_h = hadamard_matrix(head_dim, device="cuda", dtype=dtype)
+            shape = (1, kv_heads, self.max_cache_len, head_dim // 2)
+            cache_dtype = torch.int8
+        elif kv_quant == "hyquant":
             shape = (1, kv_heads, self.max_cache_len, head_dim // 2)
             cache_dtype = torch.int8
         elif kv_quant == "int8":
@@ -432,7 +521,7 @@ class CudaGraphDecodeSession:
         self.v_cache = [
             torch.zeros(shape, dtype=cache_dtype, device="cuda") for _ in range(layers)
         ]
-        if kv_quant in {"int8", "int4"}:
+        if kv_quant in {"int8", "int4", "oscar", "hyquant", "hyquant_oscar"}:
             scale_shape = (1, kv_heads, self.max_cache_len)
             self.k_scale = [
                 torch.zeros(scale_shape, dtype=torch.float32, device="cuda")
@@ -446,7 +535,69 @@ class CudaGraphDecodeSession:
             self.k_scale = []
             self.v_scale = []
 
-        if kv_quant == "int4":
+        if kv_quant in {"hyquant", "hyquant_oscar"}:
+            max_topk = max(1, int(self.max_cache_len * self.hyquant_top_ratio))
+            self.k_topk = [
+                torch.zeros((1, kv_heads, max_topk, head_dim), dtype=dtype, device="cuda")
+                for _ in range(layers)
+            ]
+            self.v_topk = [
+                torch.zeros((1, kv_heads, max_topk, head_dim), dtype=dtype, device="cuda")
+                for _ in range(layers)
+            ]
+            self.k_window = [
+                torch.zeros((1, kv_heads, self.hyquant_window_size, head_dim), dtype=dtype, device="cuda")
+                for _ in range(layers)
+            ]
+            self.v_window = [
+                torch.zeros((1, kv_heads, self.hyquant_window_size, head_dim), dtype=dtype, device="cuda")
+                for _ in range(layers)
+            ]
+            self.k_staging = [
+                torch.zeros(
+                    (1, kv_heads, self.hyquant_staging_size, head_dim),
+                    dtype=dtype,
+                    device="cuda",
+                )
+                for _ in range(layers)
+            ]
+            self.v_staging = [
+                torch.zeros(
+                    (1, kv_heads, self.hyquant_staging_size, head_dim),
+                    dtype=dtype,
+                    device="cuda",
+                )
+                for _ in range(layers)
+            ]
+            self._hyquant_topk_len = 0
+            self._hyquant_win_len = 0
+            self._hyquant_quant_len = 0
+            self._hyquant_staging_len = 0
+            splits_int4 = self._attention_splits
+            splits_bf16 = max(1, splits_int4 // 4)
+            total_splits = splits_int4 + splits_bf16
+            self._hyquant_scratchpad = {
+                "part_max": torch.empty(heads, total_splits, dtype=torch.float32, device="cuda"),
+                "part_sum": torch.empty(heads, total_splits, dtype=torch.float32, device="cuda"),
+                "part_acc": torch.empty(heads, total_splits, head_dim, dtype=torch.float32, device="cuda"),
+                "pm_q": torch.empty(heads, splits_int4, dtype=torch.float32, device="cuda"),
+                "ps_q": torch.empty(heads, splits_int4, dtype=torch.float32, device="cuda"),
+                "pa_q": torch.empty(heads, splits_int4, head_dim, dtype=torch.float32, device="cuda"),
+                "pm_a": torch.empty(heads, splits_bf16, dtype=torch.float32, device="cuda"),
+                "ps_a": torch.empty(heads, splits_bf16, dtype=torch.float32, device="cuda"),
+                "pa_a": torch.empty(heads, splits_bf16, head_dim, dtype=torch.float32, device="cuda"),
+            }
+            self._hyquant_out_buf = torch.empty(heads, head_dim, dtype=dtype, device="cuda")
+
+        else:
+            self.k_topk = []
+            self.v_topk = []
+            self.k_window = []
+            self.v_window = []
+            self.k_staging = []
+            self.v_staging = []
+
+        if kv_quant in {"int4", "oscar", "hyquant", "hyquant_oscar"}:
             self._q_rope_buf = torch.zeros(
                 (1, heads, 1, head_dim), dtype=dtype, device="cuda"
             )
@@ -456,7 +607,11 @@ class CudaGraphDecodeSession:
         self.token = torch.zeros(1, 1, dtype=torch.long, device="cuda")
         self.position = torch.zeros(1, dtype=torch.long, device="cuda")
         self.valid_len = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.last_hidden: torch.Tensor | None = None
+        # Persistent sink for the post-final-norm hidden state.  CUDA Graph
+        # replay re-executes GPU work only, so the host-side attribute must keep
+        # pointing at one buffer: both ``prefill`` and the captured decode body
+        # copy into this tensor instead of re-binding the attribute.
+        self.last_hidden = torch.zeros(1, 1, hidden, dtype=dtype, device="cuda")
         self.rope_cos, self.rope_sin = self._build_rope_tables(dtype)
 
         self._graphs: list[torch.cuda.CUDAGraph] = []
@@ -585,7 +740,7 @@ class CudaGraphDecodeSession:
             attention = layer.self_attn
             q, k, v = self._project_qkv(index, layer, normed, seq_len)
             q, k = _apply_rope(q, k, cos, sin)
-            if self._kv_quant == "int4":
+            if self._kv_quant in {"int4", "oscar"}:
                 assert self.hadamard_h is not None
                 q_rot = torch.matmul(q, self.hadamard_h)
                 k_rot = torch.matmul(k, self.hadamard_h)
@@ -610,6 +765,62 @@ class CudaGraphDecodeSession:
 
                 out = self._prefill_attention(q_rot, k_rot, v_rot)
                 out = torch.matmul(out, self.hadamard_h)
+            elif self._kv_quant in {"hyquant", "hyquant_oscar"}:
+                W = min(self.hyquant_window_size, seq_len)
+                prefix_len = seq_len - W
+                if prefix_len > 0:
+                    vidx, _ = identify_vertical_line_tokens(
+                        q[:, :, -W:, :],
+                        k[:, :, :prefix_len, :],
+                        window_size=W,
+                        top_ratio=self.hyquant_top_ratio,
+                        kv_repeat=self.num_q_heads // self.num_kv_heads,
+                    )
+                    topk_count = int(vidx.shape[-1])
+                else:
+                    vidx = torch.empty((1, self.num_kv_heads, 0), dtype=torch.long, device="cuda")
+                    topk_count = 0
+
+                k_topk, v_topk, k_win, v_win, k_comp, v_comp = partition_kv_hyquant(
+                    k, v, vidx, window_size=W
+                )
+                self._hyquant_topk_len = topk_count
+                self._hyquant_win_len = W
+                self._hyquant_quant_len = k_comp.shape[2]
+                self._hyquant_staging_len = 0
+
+                if self._kv_quant == "hyquant_oscar" and self.hadamard_h is not None:
+                    k_topk = torch.matmul(k_topk, self.hadamard_h)
+                    v_topk = torch.matmul(v_topk, self.hadamard_h)
+                    k_win = torch.matmul(k_win, self.hadamard_h)
+                    v_win = torch.matmul(v_win, self.hadamard_h)
+                    k_comp = torch.matmul(k_comp, self.hadamard_h)
+                    v_comp = torch.matmul(v_comp, self.hadamard_h)
+
+                if topk_count > 0:
+                    self.k_topk[index][:, :, :topk_count, :].copy_(k_topk)
+                    self.v_topk[index][:, :, :topk_count, :].copy_(v_topk)
+                if W > 0:
+                    self.k_window[index][:, :, :W, :].copy_(k_win)
+                    self.v_window[index][:, :, :W, :].copy_(v_win)
+
+                if self._hyquant_quant_len > 0:
+                    k_fp = k_comp.to(torch.float32)
+                    k_scale = (k_fp.abs().amax(dim=-1) / 7.0).clamp_min(1e-8)
+                    q_k = (k_fp / k_scale.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int8)
+                    half = self.head_dim // 2
+                    k1, k2 = q_k[..., :half], q_k[..., half:]
+                    self.k_cache[index][:, :, :self._hyquant_quant_len] = (k1 & 0x0F) | ((k2 & 0x0F) << 4)
+                    self.k_scale[index][:, :, :self._hyquant_quant_len] = k_scale
+
+                    v_fp = v_comp.to(torch.float32)
+                    v_scale = (v_fp.abs().amax(dim=-1) / 7.0).clamp_min(1e-8)
+                    q_v = (v_fp / v_scale.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int8)
+                    v1, v2 = q_v[..., :half], q_v[..., half:]
+                    self.v_cache[index][:, :, :self._hyquant_quant_len] = (v1 & 0x0F) | ((v2 & 0x0F) << 4)
+                    self.v_scale[index][:, :, :self._hyquant_quant_len] = v_scale
+
+                out = self._prefill_attention(q, k, v)
             elif self._kv_quant == "int8":
                 k_fp = k.to(torch.float32)
                 k_scale = (k_fp.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
@@ -667,7 +878,7 @@ class CudaGraphDecodeSession:
         logits = self._logits(normed_last)
         self.token.copy_(logits.argmax(-1))
         self.length = seq_len
-        self.last_hidden = normed_last
+        self.last_hidden.copy_(normed_last)
         return int(self.token.item())
 
     def _prefill_mlp_int8(
@@ -742,7 +953,7 @@ class CudaGraphDecodeSession:
                 normed = self._norm(layer.input_layernorm, hidden, quantize)
                 q, k, v = self._project_qkv(index, layer, normed, 1)
 
-            if self._kv_quant == "int4":
+            if self._kv_quant in {"int4", "oscar"}:
                 assert self.hadamard_h is not None
                 self._rope_decode(
                     q,
@@ -776,6 +987,96 @@ class CudaGraphDecodeSession:
                     quantize_out=False,
                 )
                 out = torch.matmul(out, self.hadamard_h)
+            elif self._kv_quant in {"hyquant", "hyquant_oscar"}:
+                self._rope_decode(
+                    q,
+                    k,
+                    self.rope_cos,
+                    self.rope_sin,
+                    self._q_rope_buf,
+                    self._k_rope_buf,
+                    self.position,
+                )
+                q_in = self._q_rope_buf.reshape(self.num_q_heads, self.head_dim)
+                k_new = self._k_rope_buf
+                v_new = v
+                if self._kv_quant == "hyquant_oscar" and self.hadamard_h is not None:
+                    q_in = torch.matmul(q_in, self.hadamard_h)
+                    k_new = torch.matmul(k_new, self.hadamard_h)
+                    v_new = torch.matmul(v_new, self.hadamard_h)
+
+                active_win = self._hyquant_win_len
+                active_stg = self._hyquant_staging_len
+                if active_win < self.hyquant_window_size:
+                    self.k_window[index][:, :, active_win : active_win + 1, :].copy_(k_new)
+                    self.v_window[index][:, :, active_win : active_win + 1, :].copy_(v_new)
+                    active_win += 1
+                else:
+                    stg_idx = self._hyquant_staging_len
+                    self.k_staging[index][:, :, stg_idx : stg_idx + 1, :].copy_(
+                        self.k_window[index][:, :, :1, :]
+                    )
+                    self.v_staging[index][:, :, stg_idx : stg_idx + 1, :].copy_(
+                        self.v_window[index][:, :, :1, :]
+                    )
+                    if self.hyquant_window_size > 1:
+                        self.k_window[index][:, :, :-1, :].copy_(
+                            self.k_window[index][:, :, 1:, :].clone()
+                        )
+                        self.v_window[index][:, :, :-1, :].copy_(
+                            self.v_window[index][:, :, 1:, :].clone()
+                        )
+                    self.k_window[index][:, :, -1:, :].copy_(k_new)
+                    self.v_window[index][:, :, -1:, :].copy_(v_new)
+                    active_stg += 1
+
+                k_bf16 = torch.cat([
+                    self.k_topk[index][0, :, :self._hyquant_topk_len, :],
+                    self.k_staging[index][0, :, :active_stg, :],
+                    self.k_window[index][0, :, :active_win, :],
+                ], dim=1).contiguous()
+                v_bf16 = torch.cat([
+                    self.v_topk[index][0, :, :self._hyquant_topk_len, :],
+                    self.v_staging[index][0, :, :active_stg, :],
+                    self.v_window[index][0, :, :active_win, :],
+                ], dim=1).contiguous()
+
+                if self._use_hyquant_cuda:
+                    splits_int4 = self._attention_splits
+                    splits_bf16 = max(1, splits_int4 // 4)
+                    out = hyquant_decode_attention_cuda(
+                        q_in,
+                        self.k_cache[index][0, :, :self._hyquant_quant_len, :],
+                        self.v_cache[index][0, :, :self._hyquant_quant_len, :],
+                        self.k_scale[index][0, :, :self._hyquant_quant_len],
+                        self.v_scale[index][0, :, :self._hyquant_quant_len],
+                        k_bf16,
+                        v_bf16,
+                        splits_int4=splits_int4,
+                        splits_bf16=splits_bf16,
+                        out=self._hyquant_out_buf,
+                        scratchpad=self._hyquant_scratchpad,
+                    )
+                else:
+                    splits_int4 = self._attention_splits
+                    splits_bf16 = max(1, splits_int4 // 4)
+                    out = self._hyquant_decode_attention(
+                        q_in,
+                        self.k_cache[index][0, :, :self._hyquant_quant_len, :],
+                        self.v_cache[index][0, :, :self._hyquant_quant_len, :],
+                        self.k_scale[index][0, :, :self._hyquant_quant_len],
+                        self.v_scale[index][0, :, :self._hyquant_quant_len],
+                        k_bf16,
+                        v_bf16,
+                        splits_quant=splits_int4,
+                        splits_anchor=splits_bf16,
+                        out=self._hyquant_out_buf,
+                        scratchpad=self._hyquant_scratchpad,
+                    )
+
+                if self._kv_quant == "hyquant_oscar" and self.hadamard_h is not None:
+                    out = torch.matmul(out, self.hadamard_h)
+                out = out.reshape(1, self.num_q_heads, 1, self.head_dim)
             elif self._kv_quant == "int8":
                 self._rope_write_qkv_int8(
                     q,
@@ -861,10 +1162,24 @@ class CudaGraphDecodeSession:
                     quantize=quantize,
                     residual=residual,
                 )
-        logits = self._logits(
-            _rms_norm(model.model.norm, hidden, fused=self._fuse_norms)
-        )
+            # Same capture point as the verify body (layer output, HF-style
+            # post-layer index), so a single-step trajectory and a verify
+            # window agree row-for-row.  A no-op unless the session was built
+            # with ``capture_layer_ids``.  The decode body keeps the [1, 1, H]
+            # layout; the row buffer is [rows, H].
+            self._capture_layer_rows(index, hidden.reshape(1, -1), 1)
+        final_hidden = _rms_norm(model.model.norm, hidden, fused=self._fuse_norms)
+        # Keep the post-final-norm state available to teacher-forced cache
+        # builders and lightweight drafters.  The copy targets the persistent
+        # sink, so readers observe fresh values after every graph replay.
+        self.last_hidden.copy_(final_hidden)
+        logits = self._logits(final_hidden)
         self.token.copy_(logits.argmax(-1))
+        if self._kv_quant in {"hyquant", "hyquant_oscar"}:
+            if self._hyquant_win_len < self.hyquant_window_size:
+                self._hyquant_win_len += 1
+            else:
+                self._hyquant_staging_len += 1
 
     def _capture_layer_rows(self, index: int, hidden: torch.Tensor, rows: int) -> None:
         """Record a layer's output rows for the DSpark draft's context features.
@@ -1072,6 +1387,33 @@ class CudaGraphDecodeSession:
             return self._residual_project(mlp.down_proj, activation, residual)
         return mlp.down_proj(mlp.act_fn(gate) * up)
 
+    def _flush_hyquant_staging(self) -> None:
+        """Append full-precision evicted-window tokens to the INT4 prefix."""
+
+        count = self._hyquant_staging_len
+        if count < self.hyquant_staging_size:
+            return
+        start = self._hyquant_quant_len
+        end = start + count
+        if end > self.max_cache_len:
+            raise ValueError("HyQuant quantized prefix exceeds max_cache_len")
+        half = self.head_dim // 2
+        for index in range(self.num_layers):
+            k_fp = self.k_staging[index][0, :, :count, :].to(torch.float32)
+            v_fp = self.v_staging[index][0, :, :count, :].to(torch.float32)
+            k_scale = (k_fp.abs().amax(dim=-1) / 7.0).clamp_min(1e-8)
+            v_scale = (v_fp.abs().amax(dim=-1) / 7.0).clamp_min(1e-8)
+            q_k = (k_fp / k_scale.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int8)
+            q_v = (v_fp / v_scale.unsqueeze(-1)).round().clamp(-8, 7).to(torch.int8)
+            k_packed = (q_k[..., :half] & 0x0F) | ((q_k[..., half:] & 0x0F) << 4)
+            v_packed = (q_v[..., :half] & 0x0F) | ((q_v[..., half:] & 0x0F) << 4)
+            self.k_cache[index][0, :, start:end, :].copy_(k_packed)
+            self.v_cache[index][0, :, start:end, :].copy_(v_packed)
+            self.k_scale[index][0, :, start:end].copy_(k_scale)
+            self.v_scale[index][0, :, start:end].copy_(v_scale)
+        self._hyquant_quant_len = end
+        self._hyquant_staging_len = 0
+
     def _fill_step_state(self, length: int) -> None:
         self.position.fill_(length - 1)
         self.valid_len.fill_(length)
@@ -1093,13 +1435,18 @@ class CudaGraphDecodeSession:
         saved_v = [cache[:, :, slot].clone() for cache in self.v_cache]
         saved_ks = (
             [scale[:, :, slot].clone() for scale in self.k_scale]
-            if self._kv_quant in {"int8", "int4"}
+            if self._kv_quant in {"int8", "int4", "oscar", "hyquant", "hyquant_oscar"}
             else []
         )
         saved_vs = (
             [scale[:, :, slot].clone() for scale in self.v_scale]
-            if self._kv_quant in {"int8", "int4"}
+            if self._kv_quant in {"int8", "int4", "oscar", "hyquant", "hyquant_oscar"}
             else []
+        )
+        saved_staging_len = (
+            self._hyquant_staging_len
+            if self._kv_quant in {"hyquant", "hyquant_oscar"}
+            else 0
         )
         self._fill_step_state(slot + 1)
         with torch.inference_mode():
@@ -1108,9 +1455,11 @@ class CudaGraphDecodeSession:
         for index in range(self.num_layers):
             self.k_cache[index][:, :, slot] = saved_k[index]
             self.v_cache[index][:, :, slot] = saved_v[index]
-            if self._kv_quant in {"int8", "int4"}:
+            if self._kv_quant in {"int8", "int4", "oscar", "hyquant", "hyquant_oscar"}:
                 self.k_scale[index][:, :, slot] = saved_ks[index]
                 self.v_scale[index][:, :, slot] = saved_vs[index]
+        if self._kv_quant in {"hyquant", "hyquant_oscar"}:
+            self._hyquant_staging_len = saved_staging_len
         self.token.copy_(saved_token)
         self._warmed = True
 
@@ -1119,8 +1468,17 @@ class CudaGraphDecodeSession:
 
         if self._graphs:
             return
+        if self._kv_quant in {"hyquant", "hyquant_oscar"}:
+            # Anchor lengths change token by token; this path needs a dynamic
+            # valid-length kernel contract before it can use one static graph.
+            return
         self._warm()
         saved_token = self.token.clone()
+        saved_staging_len = (
+            self._hyquant_staging_len
+            if self._kv_quant in {"hyquant", "hyquant_oscar"}
+            else 0
+        )
         graph = torch.cuda.CUDAGraph()
         try:
             with torch.inference_mode():
@@ -1131,6 +1489,8 @@ class CudaGraphDecodeSession:
             # Capture advanced the token buffer once; restore it so the first
             # replay starts from the same token.
             self.token.copy_(saved_token)
+            if self._kv_quant in {"hyquant", "hyquant_oscar"}:
+                self._hyquant_staging_len = saved_staging_len
         self._graphs.append(graph)
 
     def capture_until(self, max_length: int) -> int:
@@ -1159,6 +1519,17 @@ class CudaGraphDecodeSession:
             raise ValueError("decode_batch steps must be positive")
         if self.length + steps > self.max_cache_len:
             raise ValueError(f"decode exceeds max_cache_len {self.max_cache_len}")
+        if self._kv_quant in {"hyquant", "hyquant_oscar"}:
+            tokens = torch.empty(steps, dtype=torch.long, device=self.token.device)
+            for index in range(steps):
+                self._flush_hyquant_staging()
+                length = self.length + 1
+                self._fill_step_state(length)
+                self._decode_body()
+                self.length = length
+                self.decode_steps += 1
+                tokens[index].copy_(self.token.reshape(()))
+            return tokens
         if not self._graphs:
             self.capture()
         tokens = torch.empty(steps, dtype=torch.long, device=self.token.device)

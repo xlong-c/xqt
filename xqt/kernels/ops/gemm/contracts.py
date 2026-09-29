@@ -13,28 +13,12 @@ import torch
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-
-_DTYPES = frozenset(
-    {
-        "fp32",
-        "int32",
-        "fp16",
-        "bf16",
-        "int8",
-        "int4",
-        "int3",
-        "int2",
-        "fp8_e4m3",
-        "fp8_e5m2",
-        "fp4",
-        "mxfp8",
-        "mxfp6",
-        "mxfp4",
-        "nvfp4",
-        "codebook",
-        "none",
-    }
+from xqt.contracts.precision_format import (
+    PackingFormatSpec,
+    PrecisionFormatSpec,
+    resolve_precision_format,
 )
+
 _GRANULARITIES = frozenset({"none", "per_tensor", "per_channel", "per_token", "groupwise", "blockwise"})
 _SCALE_SOURCES = frozenset({"none", "weight_offline", "weight_load_time", "activation_static", "activation_dynamic"})
 _OPS = frozenset({"dense", "batched", "grouped"})
@@ -198,8 +182,10 @@ class QuantSpec:
             "output_dtype",
         ):
             value = str(getattr(self, field_name))
-            if value not in _DTYPES:
-                raise ValueError(f"QuantSpec.{field_name} unsupported dtype: {value!r}")
+            try:
+                value = resolve_precision_format(value, allow_none=True).name
+            except ValueError as exc:
+                raise ValueError(f"QuantSpec.{field_name} unsupported dtype: {value!r}") from exc
             object.__setattr__(self, field_name, value)
         for field_name in ("weight_granularity", "activation_granularity"):
             value = str(getattr(self, field_name))
@@ -214,40 +200,45 @@ class QuantSpec:
             object.__setattr__(self, "group_size", int(self.group_size))
         elif self.group_size is not None:
             raise ValueError("group_size is only valid for groupwise/blockwise weights")
+        scale_format = resolve_precision_format(self.weight_dtype, allow_none=True).scale
+        if scale_format is not None and scale_format.block_size is not None:
+            if (
+                self.weight_granularity not in {"groupwise", "blockwise"}
+                or self.group_size != scale_format.block_size
+            ):
+                raise ValueError(
+                    f"QuantSpec.weight_dtype={self.weight_dtype!r} requires "
+                    f"groupwise/blockwise group_size={scale_format.block_size}"
+                )
         for field_name in ("symmetric", "weight_zero_point", "activation_zero_point"):
             if not isinstance(getattr(self, field_name), bool):
                 raise TypeError(f"QuantSpec.{field_name} must be bool")
-        if self.weight_dtype in {"fp8_e4m3", "fp8_e5m2"}:
+        weight_format = resolve_precision_format(self.weight_dtype, allow_none=True)
+        activation_format = resolve_precision_format(self.activation_dtype, allow_none=True)
+        if weight_format.is_float:
             if not self.symmetric:
-                raise ValueError("FP8 weights are signed and cannot declare symmetric=False")
-            if self.weight_zero_point:
+                if self.weight_dtype in {"fp8_e4m3", "fp8_e5m2"}:
+                    raise ValueError("FP8 weights are signed and cannot declare symmetric=False")
+                raise ValueError("floating-point weights cannot declare symmetric=False")
+        if self.weight_zero_point and not weight_format.supports_zero_point:
+            if self.weight_dtype in {"fp8_e4m3", "fp8_e5m2"}:
                 raise ValueError("FP8 weights do not support integer zero points")
-        if self.activation_dtype in {"fp8_e4m3", "fp8_e5m2"} and self.activation_zero_point:
-            raise ValueError("FP8 activations do not support integer zero points")
+            raise ValueError(f"{self.weight_dtype} weights do not support integer zero points")
+        if self.activation_zero_point and not activation_format.supports_zero_point:
+            if self.activation_dtype in {"fp8_e4m3", "fp8_e5m2"}:
+                raise ValueError("FP8 activations do not support integer zero points")
+            raise ValueError(f"{self.activation_dtype} activations do not support integer zero points")
         for field_name in ("weight_scale_source", "activation_scale_source"):
             value = str(getattr(self, field_name))
             if value not in _SCALE_SOURCES:
                 raise ValueError(f"QuantSpec.{field_name} unsupported value: {value!r}")
             object.__setattr__(self, field_name, value)
-        if self.weight_dtype in {
-            "int4",
-            "int8",
-            "int3",
-            "int2",
-            "fp8_e4m3",
-            "fp8_e5m2",
-            "fp4",
-            "mxfp8",
-            "mxfp6",
-            "mxfp4",
-            "nvfp4",
-            "codebook",
-        }:
+        if weight_format.requires_weight_scale:
             if self.weight_scale_source == "none":
                 raise ValueError("quantized weights require weight_scale_source")
         elif self.weight_scale_source != "none":
             raise ValueError("dense weights cannot declare a weight scale source")
-        if self.activation_dtype in {"int8", "fp8_e4m3", "fp8_e5m2"}:
+        if activation_format.supports_activation_scale:
             if self.activation_scale_source not in {"activation_static", "activation_dynamic"}:
                 raise ValueError(
                     "QuantSpec.activation_scale_source must be activation_static "
@@ -267,7 +258,15 @@ class QuantSpec:
 
     @property
     def is_weight_only(self) -> bool:
-        return self.activation_dtype not in {"int8", "fp8_e4m3", "fp8_e5m2"}
+        return not self.activation_format.supports_activation_scale
+
+    @property
+    def weight_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.weight_dtype, allow_none=True)
+
+    @property
+    def activation_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.activation_dtype, allow_none=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -386,14 +385,34 @@ class PackedWeightMetadata:
         if int(self.padded_k) < logical[1]:
             raise ValueError("padded_k cannot be smaller than logical K")
         object.__setattr__(self, "padded_k", int(self.padded_k))
-        if self.weight_dtype not in _DTYPES:
-            raise ValueError(f"unsupported packed weight dtype: {self.weight_dtype!r}")
-        if self.packed_bits not in {None, 2, 3, 4, 8}:
-            raise ValueError("packed_bits must be None, 2, 3, 4, or 8")
+        try:
+            format_spec = resolve_precision_format(self.weight_dtype, allow_none=True)
+        except ValueError as exc:
+            raise ValueError(f"unsupported packed weight dtype: {self.weight_dtype!r}") from exc
+        object.__setattr__(self, "weight_dtype", format_spec.name)
+        if format_spec.scale is not None and format_spec.scale.block_size is not None:
+            if (
+                isinstance(self.group_size, bool)
+                or not isinstance(self.group_size, int)
+                or self.group_size != format_spec.scale.block_size
+            ):
+                raise ValueError(
+                    f"{format_spec.name} PackedWeightMetadata requires "
+                    f"group_size={format_spec.scale.block_size}"
+                )
+        if self.packed_bits is not None:
+            if isinstance(self.packed_bits, bool) or int(self.packed_bits) <= 0:
+                raise ValueError("packed_bits must be a positive int or None")
+            object.__setattr__(self, "packed_bits", int(self.packed_bits))
+            if format_spec.bits is not None and int(self.packed_bits) != format_spec.bits:
+                raise ValueError(
+                    f"packed_bits={self.packed_bits} does not match "
+                    f"{format_spec.name} width {format_spec.bits}"
+                )
         if self.packed_bits == 4 and self.nibble_order not in {"low_high", "high_low"}:
             raise ValueError("4-bit weights require nibble_order low_high or high_low")
-        if self.packed_bits in {2, 3} and self.nibble_order is not None:
-            raise ValueError("2/3-bit weights do not use nibble_order")
+        if self.packed_bits != 4 and self.nibble_order is not None:
+            raise ValueError("nibble_order is only valid for 4-bit weights")
         if not isinstance(self.nibble_signed, bool):
             raise TypeError("nibble_signed must be bool")
         if self.local_shape is not None:
@@ -405,11 +424,54 @@ class PackedWeightMetadata:
                 raise ValueError("global_scale must be a scalar tensor")
             if not bool(torch.isfinite(self.global_scale).all()) or bool((self.global_scale <= 0).any()):
                 raise ValueError("global_scale must be finite and positive")
-            object.__setattr__(self, "global_scale", self.global_scale.detach().to(dtype=torch.float32).reshape(()))
+            global_dtype_name = (
+                None
+                if format_spec.scale is None
+                else format_spec.scale.global_scale_dtype
+            )
+            if global_dtype_name is None:
+                raise ValueError(
+                    f"{format_spec.name} does not declare a global scale storage dtype"
+                )
+            global_dtype = getattr(torch, str(global_dtype_name).split(".")[-1], None)
+            if not isinstance(global_dtype, torch.dtype):
+                try:
+                    global_format = resolve_precision_format(
+                        global_dtype_name,
+                        allow_none=True,
+                    )
+                except ValueError:
+                    global_format = None
+                if global_format is not None:
+                    global_dtype = getattr(
+                        torch,
+                        str(global_format.storage_dtype).split(".")[-1],
+                        None,
+                    )
+            if not isinstance(global_dtype, torch.dtype):
+                raise ValueError(
+                    f"{format_spec.name} global scale storage dtype "
+                    f"{global_dtype_name!r} is not available as a PyTorch dtype"
+                )
+            object.__setattr__(
+                self,
+                "global_scale",
+                self.global_scale.detach().to(dtype=global_dtype).reshape(()),
+            )
 
     @property
     def padding_ratio(self) -> float:
         return float(self.padded_k - self.logical_shape[1]) / float(self.logical_shape[1])
+
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.weight_dtype, allow_none=True)
+
+    @property
+    def canonical_packing(self) -> PackingFormatSpec | None:
+        """Bit-code packing; backend-specific matrix layout stays in storage_layout."""
+
+        return self.precision_format.packing
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -489,6 +551,10 @@ class PackedWeight:
 
     def to_metadata_dict(self) -> dict[str, Any]:
         return self.metadata.to_dict()
+
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return self.metadata.precision_format
 
 
 @dataclass(frozen=True, slots=True)

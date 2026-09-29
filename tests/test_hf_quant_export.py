@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from xqt.core.errors import XQTArtifactError
+from xqt.contracts import KvCacheQuantizationSpec
 from xqt.export.hf_quant import export_compressed_tensors
 from xqt.contracts.external import probe_external_quant_config
 from xqt.compression.quant.quantizers.awq_gptq_weight_only import quantize_with_awq_weight_only
@@ -102,6 +103,76 @@ def test_generate_serving_config_from_export(tmp_path: Path) -> None:
     )
     assert with_kv["kv_cache_dtype"] == "fp8_e4m3"
 
+    static_spec = KvCacheQuantizationSpec.calibrated_int8(value_domain="cache_entry")
+    with_static_kv = generate_serving_config(
+        None,
+        engine="vllm",
+        method="kv_scale",
+        metadata={
+            "kv_cache_quant": {
+                "mode": "per_tensor_scale",
+                "dtype": "int8",
+                "spec": static_spec.to_dict(),
+            }
+        },
+    )
+    assert with_static_kv["kv_cache_dtype"] == "int8"
+
+    with pytest.raises(XQTArtifactError, match="typed quantization spec"):
+        generate_serving_config(
+            None,
+            engine="vllm",
+            method="kv_scale",
+            metadata={
+                "kv_cache_quant": {
+                    "mode": "per_tensor_scale",
+                    "dtype": "int8",
+                }
+            },
+        )
+
+    projection_spec = KvCacheQuantizationSpec.calibrated_int8()
+    with pytest.raises(XQTArtifactError, match="cache_entry"):
+        generate_serving_config(
+            None,
+            engine="vllm",
+            method="kv_scale",
+            metadata={
+                "kv_cache_quant": {
+                    "mode": "per_tensor_scale",
+                    "dtype": "int8",
+                    "spec": projection_spec.to_dict(),
+                }
+            },
+        )
+
+    dynamic_spec = KvCacheQuantizationSpec.for_graph_decode("int8")
+    with pytest.raises(XQTArtifactError, match="static calibrated"):
+        generate_serving_config(
+            None,
+            engine="vllm",
+            method="kv_scale",
+            metadata={
+                "kv_cache_quant": {
+                    "dtype": "int8",
+                    "spec": dynamic_spec.to_dict(),
+                }
+            },
+        )
+
+    with pytest.raises(XQTArtifactError, match="does not match"):
+        generate_serving_config(
+            None,
+            engine="vllm",
+            method="kv_scale",
+            metadata={
+                "kv_cache_quant": {
+                    "dtype": "fp8",
+                    "spec": static_spec.to_dict(),
+                }
+            },
+        )
+
     path = write_serving_config(
         tmp_path / "serve.json",
         quant_pair_path=out,
@@ -162,4 +233,3 @@ def test_export_compressed_tensors_with_kv_cache_scales(tmp_path: Path) -> None:
     assert info is not None
     assert "kv_cache_scheme" in info.extra
     assert info.extra["kv_cache_scheme"]["type"] == "fp8"
-

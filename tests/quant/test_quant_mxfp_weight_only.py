@@ -3,13 +3,17 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+import pytest
 import torch
 
 from xqt.core.schema import QuantConfig
 from xqt.core.types import XQTContext
 from xqt.compression.quant import execute_quantization_plan
 from xqt.compression.quant.plan import build_quantization_plan
-from xqt.compression.quant.quantizers.mxfp_weight_only import MXFPWeightOnlyLinear
+from xqt.compression.quant.quantizers.mxfp_standard import (
+    MXFPStandardWeightOnlyLinear,
+    quantize_with_mxfp_standard,
+)
 
 
 class _TinyMLP(torch.nn.Module):
@@ -63,13 +67,13 @@ def _base_config() -> dict:
                 "enabled": True,
                 "backend": "pytorch",
                 "method": "awq",
-                "strategy": "w4a16_mxfp4",
+                "strategy": "w8a16_mxfp8",
                 "compute": "dequant_fp16",
                 "policy": {
                     "dtype": "mxfp",
                     "scheme": "weight_only",
                     "precision": 8,
-                    "block_size": 4,
+                    "block_size": 32,
                     "include_module_types": ["Linear"],
                     "exclude_name_patterns": [],
                 },
@@ -92,21 +96,23 @@ def test_pytorch_mxfp_weight_only_executes_weight_only_linear_rewrite() -> None:
     assert len(execution.reports) == 1
     report = execution.reports[0]
     assert report.backend == "pytorch"
-    assert report.strategy == "w4a16_mxfp4"
+    assert report.strategy == "w8a16_mxfp8"
     assert report.metadata["executed"] is True
-    assert report.metadata["execution_state"] == "w4a16_mxfp4"
+    assert report.metadata["execution_state"] == "w8a16_mxfp8"
     assert report.metadata["mx_precision"] == 8
-    assert report.metadata["block_size"] == 4
+    assert report.metadata["block_size"] == 32
+    assert report.metadata["format_contract"] == "standard"
     assert "fc1" in report.quantized_modules
     assert "fc2" in report.quantized_modules
 
     quantized_model = execution.model
     assert isinstance(quantized_model, _TinyMLP)
-    assert isinstance(quantized_model.fc1, MXFPWeightOnlyLinear)
-    assert isinstance(quantized_model.fc2, MXFPWeightOnlyLinear)
+    assert isinstance(quantized_model.fc1, MXFPStandardWeightOnlyLinear)
+    assert isinstance(quantized_model.fc2, MXFPStandardWeightOnlyLinear)
     assert quantized_model.fc1.mx_precision == 8
-    assert quantized_model.fc1.block_size == 4
-    assert quantized_model.fc1.weight_scale.shape == (8, 2)
+    assert quantized_model.fc1.block_size == 32
+    assert quantized_model.fc1.weight_scale.dtype == torch.uint8
+    assert quantized_model.fc1.weight_scale.shape == (8, 1)
 
     quantized_output = quantized_model(sample)
     assert quantized_output.shape == baseline.shape
@@ -114,8 +120,9 @@ def test_pytorch_mxfp_weight_only_executes_weight_only_linear_rewrite() -> None:
     assert max_diff < 0.2
 
 
-def test_pytorch_mxfp_weight_only_supports_mxfp4_storage() -> None:
+def test_pytorch_mxfp_weight_only_supports_standard_mxfp4_storage() -> None:
     config_dict = _base_config()
+    config_dict["compression"]["quant"]["strategy"] = "w4a16_mxfp4"
     config_dict["compression"]["quant"]["policy"]["precision"] = 4
     quant_config = _quant_config(config_dict)
     model = _TinyMLP().eval()
@@ -126,10 +133,13 @@ def test_pytorch_mxfp_weight_only_supports_mxfp4_storage() -> None:
 
     quantized_model = execution.model
     assert isinstance(quantized_model, _TinyMLP)
-    assert isinstance(quantized_model.fc1, MXFPWeightOnlyLinear)
+    assert isinstance(quantized_model.fc1, MXFPStandardWeightOnlyLinear)
     assert quantized_model.fc1.mx_precision == 4
     assert quantized_model.fc1.packed_weight.dtype == torch.uint8
+    assert quantized_model.fc1.format_name == "mxfp4"
+    assert quantized_model.fc1.format_contract == "standard"
     assert execution.reports[0].metadata["mx_precision"] == 4
+    assert execution.reports[0].metadata["format_contract"] == "standard"
 
 
 def test_mxfp_weight_only_report_includes_calibration_summary_when_inputs_provided() -> None:
@@ -149,6 +159,23 @@ def test_mxfp_weight_only_report_includes_calibration_summary_when_inputs_provid
     assert report.calibration_samples == 2
     assert report.calibration_summary is not None
     assert report.algorithm_executable is False
-    assert report.method_semantics == "awq_gptq_label_only_groupwise_weight_only_storage_quantization"
+    assert report.method_semantics == "awq_gptq_label_only_standard_mxfp_storage_quantization"
     assert report.calibration_summary["sample_count"] == 2
     assert report.calibration_summary["batch_count"] == 2
+
+
+def test_standard_mxfp_rejects_conflicting_format_and_block_selectors() -> None:
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+
+    with pytest.raises(ValueError, match="conflicts with mxfp4 precision"):
+        quantize_with_mxfp_standard(
+            model,
+            strategy="w4a16_mxfp4",
+            policy={"precision": 8},
+        )
+    with pytest.raises(ValueError, match="requires block_size=32"):
+        quantize_with_mxfp_standard(
+            model,
+            strategy="w4a16_mxfp4",
+            policy={"precision": 4, "block_size": 16},
+        )

@@ -50,6 +50,11 @@ from .mxfp_weight_only import (
     MXFPWeightOnlyLinear,
     quantize_with_mxfp_weight_only,
 )
+from .mxfp_standard import (
+    MXFPStandardQuantizationResult,
+    MXFPStandardWeightOnlyLinear,
+    quantize_with_mxfp_standard,
+)
 from .fp4_dynamic import (
     FP4DynamicLinear,
     FP4DynamicQuantizationResult,
@@ -60,6 +65,12 @@ from .fp4_dynamic import (
 from .svd import (
     SVDQuantResult,
     quantize_with_svd,
+)
+from .gsq import (
+    GSQQuantizationResult,
+    GSQWeightOnlyLinear,
+    execute_gsq_component,
+    quantize_with_gsq,
 )
 from .turboquant import (
     TurboQuantCodec,
@@ -85,12 +96,14 @@ __all__ = [
     "Int8MmaLinear",
     "Int8MmaQuantizationResult",
     "MXFPQuantizationResult",
+    "MXFPStandardQuantizationResult",
     "Quantizer",
     "QuantizerOptions",
     "QuantizerResult",
     "QuantizerTemplate",
     "FP4WeightOnlyLinear",
     "MXFPWeightOnlyLinear",
+    "MXFPStandardWeightOnlyLinear",
     "SVDQuantResult",
     "TurboQuantCodec",
     "TurboQuantEncoding",
@@ -114,12 +127,17 @@ __all__ = [
     "quantize_with_int8_mma",
     "quantize_with_mxfp4_dynamic",
     "quantize_with_mxfp_weight_only",
+    "quantize_with_mxfp_standard",
     "quantize_with_nvfp4_dynamic",
     "quantize_with_fp4_weight_only",
     "quantize_with_gptq_fp4",
     "quantize_with_gptq_weight_only",
+    "quantize_with_gsq",
     "quantize_with_svd",
     "quantize_with_w4_storage_int8_mma",
+    "GSQQuantizationResult",
+    "GSQWeightOnlyLinear",
+    "execute_gsq_component",
 ]
 
 
@@ -157,6 +175,7 @@ from .int8_mma import execute_int8_mma_component  # noqa: E402
 from .kv_scale import execute_kv_scale_component  # noqa: E402
 from .moe_weight_only import execute_moe_weight_only_component  # noqa: E402
 from .mxfp_weight_only import execute_mxfp_weight_only_component  # noqa: E402
+from .mxfp_standard import execute_mxfp_standard_component  # noqa: E402
 from .svd import execute_svdquant_component  # noqa: E402
 from .w4_storage_int8_mma import execute_w4_storage_int8_mma_component  # noqa: E402
 
@@ -191,7 +210,12 @@ _fp4_weight_only_route_handler = component_route_handler(
 _awq_gptq_route_handler = component_route_handler(
     execute_awq_gptq_weight_only_component
 )
-_mxfp_route_handler = component_route_handler(execute_mxfp_weight_only_component)
+# ``mxfp_weight_only`` is the public route used by the workflow/operator
+# bridge.  Keep it connected to the packed bridge implementation; the
+# standards-compliant storage quantizer remains available through its direct
+# API and must not silently remove the runtime bridge from existing recipes.
+_mxfp_route_handler = component_route_handler(execute_mxfp_standard_component)
+_gsq_route_handler = component_route_handler(execute_gsq_component)
 _fp4_dynamic_nvfp4_route_handler = component_route_handler(
     execute_dynamic_fp4_component,
     executor_kwargs={
@@ -359,6 +383,19 @@ register_quant_route(
         priority=40,
         maturity="executable",
         methods=("turboquant",),
+        primary_kernel='dequant_fp16',
+        reference_kernel='torch'
+    )
+)
+register_quant_route(
+    QuantRouteRegistration(
+        name="gsq",
+        backend="pytorch",
+        handler=_gsq_route_handler,
+        matcher=route_matcher(methods=("gsq",)),
+        priority=45,
+        maturity="executable",
+        methods=("gsq",),
         primary_kernel='dequant_fp16',
         reference_kernel='torch'
     )

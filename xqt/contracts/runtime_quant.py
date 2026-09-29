@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from xqt.contracts.quant_scheme import QuantScheme
 from xqt.core.base import XQTConfigError
+from .kv_cache_quant import KvCacheQuantizationSpec
 
 RUNTIME_QUANT_CONTRACT_KEY = "runtime_quant_contract"
 RUNTIME_QUANT_CONTRACT_SCHEMA_VERSION = 1
@@ -188,6 +189,7 @@ class RuntimeQuantContract:
     module_contracts: tuple[ModuleQuantContract, ...] = ()
     no_op: bool = False
     schema_version: int = RUNTIME_QUANT_CONTRACT_SCHEMA_VERSION
+    kv_cache_quantization: KvCacheQuantizationSpec | Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not str(self.storage_layout).strip():
@@ -219,6 +221,23 @@ class RuntimeQuantContract:
             raise XQTConfigError(
                 "RuntimeQuantContract.module_contracts must not contain duplicate paths"
             )
+        kv_spec = self.kv_cache_quantization
+        if isinstance(kv_spec, Mapping):
+            kv_spec = KvCacheQuantizationSpec.from_dict(kv_spec)
+        elif kv_spec is not None and not isinstance(kv_spec, KvCacheQuantizationSpec):
+            raise XQTConfigError(
+                "RuntimeQuantContract.kv_cache_quantization must be a mapping or "
+                "KvCacheQuantizationSpec"
+            )
+        if kv_spec is not None and self.kv_cache_dtype is not None:
+            if str(self.kv_cache_dtype).strip().lower() != kv_spec.dtype:
+                raise XQTConfigError(
+                    "RuntimeQuantContract.kv_cache_dtype must match "
+                    "kv_cache_quantization.dtype"
+                )
+        kv_cache_dtype = (
+            kv_spec.dtype if kv_spec is not None else self.kv_cache_dtype
+        )
         no_op = bool(self.no_op)
         if no_op and (
             contracts
@@ -233,6 +252,8 @@ class RuntimeQuantContract:
                 "shapes, or prefill/decode support"
             )
         object.__setattr__(self, "module_contracts", contracts)
+        object.__setattr__(self, "kv_cache_dtype", kv_cache_dtype)
+        object.__setattr__(self, "kv_cache_quantization", kv_spec)
         object.__setattr__(self, "no_op", no_op)
         object.__setattr__(self, "schema_version", schema_version)
 
@@ -254,6 +275,8 @@ class RuntimeQuantContract:
             payload["module_contracts"] = [
                 item.to_dict() for item in self.module_contracts
             ]
+        if isinstance(self.kv_cache_quantization, KvCacheQuantizationSpec):
+            payload["kv_cache_quantization"] = self.kv_cache_quantization.to_dict()
         if self.no_op:
             payload["no_op"] = True
         return payload
@@ -289,6 +312,11 @@ class RuntimeQuantContract:
         repack = payload.get("repack_version")
         shard = payload.get("shard_axis")
         kv = payload.get("kv_cache_dtype")
+        raw_kv_spec = payload.get("kv_cache_quantization")
+        if raw_kv_spec is not None and not isinstance(raw_kv_spec, Mapping):
+            raise XQTConfigError(
+                "RuntimeQuantContract.kv_cache_quantization must be a mapping"
+            )
         raw_module_contracts = payload.get("module_contracts", ())
         if not isinstance(raw_module_contracts, (list, tuple)):
             raise XQTConfigError(
@@ -324,6 +352,11 @@ class RuntimeQuantContract:
             if "no_op" in payload
             else False,
             schema_version=version_i,
+            kv_cache_quantization=(
+                None
+                if raw_kv_spec is None
+                else KvCacheQuantizationSpec.from_dict(raw_kv_spec)
+            ),
         )
 
 
@@ -370,6 +403,7 @@ def build_runtime_quant_contract(
     repack_version: str | None = None,
     shard_axis: int | None = None,
     kv_cache_dtype: str | None = None,
+    kv_cache_quantization: KvCacheQuantizationSpec | Mapping[str, Any] | None = None,
     module_contracts: tuple[ModuleQuantContract, ...]
     | list[ModuleQuantContract]
     | None = None,
@@ -392,6 +426,7 @@ def build_runtime_quant_contract(
         kv_cache_dtype=kv_cache_dtype,
         module_contracts=tuple(module_contracts or ()),
         no_op=no_op,
+        kv_cache_quantization=kv_cache_quantization,
     )
 
 

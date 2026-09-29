@@ -3,7 +3,7 @@
 Default path uses an in-process CI fixture (no network / no public HF download).
 Optional real HF-style directories are gated by ``XQT_HF_QUANT_FIXTURE`` or
 ``data/xqt_hf_quant_fixtures/<name>/``; missing fixtures skip, never fail CI.
-See ``research/xqt-quant-inference-architecture/HF_CHECKPOINT_SMOKE.md``.
+See ``third_party/research/xqt-quant-inference-architecture/HF_CHECKPOINT_SMOKE.md``.
 """
 
 from __future__ import annotations

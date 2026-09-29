@@ -22,19 +22,22 @@ from xqt.contracts.packing_int4 import (
     _unpack_int3,
     _unpack_int4,
 )
+from xqt.contracts.precision_format import PrecisionFormatSpec, resolve_precision_format
 from xqt.core.compilation import can_mutate_runtime_cache as _can_mutate_runtime_cache
+
+_SUPPORTED_WEIGHT_ONLY_BITS = frozenset({2, 3, 4, 8})
 
 
 def _signed_quant_bounds(bits: int) -> tuple[int, int]:
-    if bits == 8:
-        return -128, 127
-    if bits == 4:
-        return -8, 7
-    if bits == 3:
-        return -4, 3
-    if bits == 2:
-        return -2, 1
-    raise ValueError(f"Unsupported signed weight-only bit width: {bits}")
+    if int(bits) not in _SUPPORTED_WEIGHT_ONLY_BITS:
+        raise ValueError(f"Unsupported signed weight-only bit width: {bits}")
+    format_spec = resolve_precision_format(f"int{int(bits)}")
+    if format_spec.family != "integer" or not format_spec.signed:
+        raise ValueError(f"Unsupported signed weight-only bit width: {bits}")
+    value_range = format_spec.integer_range
+    if value_range is None:
+        raise ValueError(f"{format_spec.name} has no integer range")
+    return value_range
 
 
 def _quantize_grouped_weight(
@@ -108,12 +111,23 @@ class AWQGPTQWeightOnlyLinear(nn.Module):
         self.group_size = int(group_size)
         self.padded_input_features = int(padded_input_features)
         self.bits = int(bits)
+        format_spec = resolve_precision_format(f"int{self.bits}")
+        if (
+            self.bits not in _SUPPORTED_WEIGHT_ONLY_BITS
+            or format_spec.bits != self.bits
+            or format_spec.family != "integer"
+        ):
+            raise ValueError(f"Unsupported signed weight-only bit width: {self.bits}")
         self.method = str(method)
         self._dense_weight_cache: dict[tuple[str, str], torch.Tensor] = {}
         self._dense_bias_cache: dict[tuple[str, str], torch.Tensor | None] = {}
         if self.bits != 4:
             self.tilelang_packed_dequant_gemm_args = None
-        storage_dtype = torch.uint8 if self.bits in (2, 3, 4) else torch.int8
+        storage_dtype = getattr(torch, format_spec.storage_dtype, None)
+        if storage_dtype is None:
+            raise ValueError(
+                f"Unsupported torch storage dtype {format_spec.storage_dtype!r} for {format_spec.name}"
+            )
         self.register_buffer("quantized_weight", quantized_weight.to(storage_dtype))
         self.register_buffer("weight_scale", scale.to(torch.float32))
         if bias is None:
@@ -171,6 +185,10 @@ class AWQGPTQWeightOnlyLinear(nn.Module):
             bits=self.bits,
             padded_input_features=self.padded_input_features,
         )[:, : self.input_features]
+
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(f"int{self.bits}")
 
     def expanded_weight_scale(self) -> torch.Tensor:
         """Return per-element scale expanded from the stored group-wise scale."""

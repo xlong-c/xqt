@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from xqt.contracts import QuantizedModel
+from xqt.contracts.precision_format import resolve_precision_format
 from xqt.core.types import XQTContext
 
 from xqt.kernels.ops.quantization.nvfp4 import normalize_group_scale
@@ -36,30 +37,29 @@ from .base import (
 )
 
 
-_NVFP4_QUANT_CODEBOOK = torch.tensor(
-    [
-        0.0,
-        0.5,
-        1.0,
-        1.5,
-        2.0,
-        3.0,
-        4.0,
-        6.0,
-        -0.0,
-        -0.5,
-        -1.0,
-        -1.5,
-        -2.0,
-        -3.0,
-        -4.0,
-        -6.0,
-    ],
-    dtype=torch.float32,
+_NVFP4_FORMAT = resolve_precision_format("nvfp4")
+_NVFP4_SCALE_FORMAT = (
+    None
+    if _NVFP4_FORMAT.scale is None
+    else resolve_precision_format(_NVFP4_FORMAT.scale.dtype)
 )
-_NVFP4_SCALE_DTYPE = getattr(torch, "float8_e4m3fn", torch.float32)
-_NVFP4_MAX_VALUE = 6.0
-_NVFP4_SCALE_RANGE = 448.0
+if _NVFP4_FORMAT.codebook_values is None or _NVFP4_FORMAT.max_finite is None:
+    raise RuntimeError("NVFP4 format registry is missing its codebook or max_finite")
+if _NVFP4_SCALE_FORMAT is None or _NVFP4_SCALE_FORMAT.max_finite is None:
+    raise RuntimeError("NVFP4 scale format registry is missing max_finite")
+_NVFP4_QUANT_CODEBOOK = torch.tensor(_NVFP4_FORMAT.codebook_values, dtype=torch.float32)
+_NVFP4_SCALE_TORCH_DTYPE = (
+    _NVFP4_SCALE_FORMAT.logical_dtype or _NVFP4_SCALE_FORMAT.storage_dtype
+).split(".")[-1]
+_NVFP4_SCALE_DTYPE = getattr(
+    torch,
+    _NVFP4_SCALE_TORCH_DTYPE,
+    torch.float32,
+)
+if not isinstance(_NVFP4_SCALE_DTYPE, torch.dtype):
+    _NVFP4_SCALE_DTYPE = torch.float32
+_NVFP4_MAX_VALUE = _NVFP4_FORMAT.max_finite
+_NVFP4_SCALE_RANGE = _NVFP4_SCALE_FORMAT.max_finite
 _NVFP4_GLOBAL_SCALE_RANGE = _NVFP4_MAX_VALUE * _NVFP4_SCALE_RANGE
 
 

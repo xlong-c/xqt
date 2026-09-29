@@ -537,6 +537,10 @@ def gemm_with_precision(
     """
     precision_spec = _resolve_matmul_precision(precision)
     resolved_engine = _resolve_gemm_engine(engine=engine)
+    if resolved_engine == "torch" and precision_spec.mma not in {"fp16", "bf16", "fp32"}:
+        raise XQTBackendError(
+            f"torch fallback does not support mma precision {precision_spec.mma}"
+        )
     selection = None
     if resolved_engine == "auto":
         selection = select_gemm_engine(

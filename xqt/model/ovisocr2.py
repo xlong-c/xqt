@@ -26,7 +26,7 @@ from xqt.compression.quant.quantizers.convrot_int8 import (
 from xqt.runtime.modules.convrot import materialize_convrot_execution_views
 
 
-OVISOCR2_REPO_ID = "ATH-MaaS/OvisOCR2"
+OVISOCR2_REPO_ID = "AIDC-AI/Ovis2.5-9B"
 OVISOCR2_CONVROT_INT8_STRATEGY = "w8a8_int8"
 
 _DEFAULT_EXCLUDE_NAME_PATTERNS = (

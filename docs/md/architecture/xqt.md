@@ -10,7 +10,7 @@
 - 说明 `xqt.nn`, `wrapper/materialize`, `kernel` 的总体分工入口.
 
 
-修改指导 (research): [GUIDE](../../../research/xqt-quant-inference-architecture/GUIDE.md) (长期原则), [TODO](../../../research/xqt-inference-optimization/README.md) (当前冲刺), [PLAN](../../../research/xqt-quant-inference-architecture/PLAN.md) (接口草案).
+修改指导 (research): [GUIDE](../../../third_party/research/xqt-quant-inference-architecture/GUIDE.md) (长期原则), [TODO](../../../third_party/research/xqt-inference-optimization/README.md) (当前冲刺), [PLAN](../../../third_party/research/xqt-quant-inference-architecture/PLAN.md) (接口草案).
 
 ## 不负责什么
 
@@ -94,6 +94,8 @@ XQT boundary layer:
 XQT engine:
   triton, tilelang, cutlass, cute_dsl, cutile, custom_cuda
 ```
+
+数值格式、scale 表示与子字节 packing 的共享 contract 见 [precision-format-contract.md](precision-format-contract.md)。该目录只定义数据语义，不替代各组件的执行能力声明。
 
 `kernel` 与 `xqt.nn` 的明确分割线见 [xqt-kernel-wrapper-nn-boundary.md](xqt-kernel-wrapper-nn-boundary.md). 文档和实现都不应跳过中间的 `wrapper/materialize` 层直接把 facade 等同于 kernel.
 

@@ -934,6 +934,12 @@ def bind_svdq_w4a4_linear_smalln_norm(
 
     def run_bound_smalln_norm(inputs: torch.Tensor) -> torch.Tensor:
         output = torch.empty((int(rows), packed.output_features), dtype=inputs.dtype, device=inputs.device)
+        smalln_extension.norm_row_rms(
+            inputs.contiguous(),
+            workspace.row_scales,
+            workspace.padded_rows,
+            float(eps),
+        )
         smalln_extension.norm_quantize_act_lora(
             inputs.contiguous(),
             packed.norm_weight,
@@ -1346,24 +1352,101 @@ def bind_svdq_w4a4_qkv_rmsnorm_rope(
         if tensor.dtype != packed.weight_scales.dtype:
             raise ValueError(f"{name} must match the packed weight dtype")
     extension = _load_extension()
-    return extension.bind_svdq_qkv_rmsnorm_rope(
-        workspace.quantized_activation,
-        workspace.activation_scales,
-        packed.packed_down,
-        workspace.lora_activation,
-        packed.packed_smooth,
-        packed.qweight,
-        packed.weight_scales,
-        packed.packed_up,
-        packed.packed_bias,
-        norm_q.contiguous(),
-        norm_k.contiguous(),
-        int(rows),
-        int(packed.input_features),
-        int(packed.output_features),
-        float(lora_scale),
-        float(eps),
-    )
+    if hasattr(extension, "bind_svdq_qkv_rmsnorm_rope"):
+        return extension.bind_svdq_qkv_rmsnorm_rope(
+            workspace.quantized_activation,
+            workspace.activation_scales,
+            packed.packed_down,
+            workspace.lora_activation,
+            packed.packed_smooth,
+            packed.qweight,
+            packed.weight_scales,
+            packed.packed_up,
+            packed.packed_bias,
+            norm_q.contiguous(),
+            norm_k.contiguous(),
+            int(rows),
+            int(packed.input_features),
+            int(packed.output_features),
+            float(lora_scale),
+            float(eps),
+        )
+
+    # TVM-FFI exposes stateless kernels instead of the torch C++ binding's
+    # stateful ``bind_*`` objects.  Keep the same callable contract here so
+    # both backends share the runtime module implementation.
+    class _TVMQKVRunner:
+        def _quantize(self, inputs: torch.Tensor) -> None:
+            extension.quantize_act_lora(
+                inputs.contiguous(),
+                workspace.quantized_activation,
+                workspace.activation_scales,
+                packed.packed_down,
+                workspace.lora_activation,
+                packed.packed_smooth,
+            )
+
+        def __call__(self, inputs: torch.Tensor, rotary_emb: torch.Tensor) -> torch.Tensor:
+            output = torch.empty(
+                (int(rows), packed.output_features),
+                dtype=inputs.dtype,
+                device=inputs.device,
+            )
+            workspace.lora_activation.zero_()
+            self._quantize(inputs)
+            extension.gemm_lora_qkv_rmsnorm_rope(
+                workspace.quantized_activation,
+                packed.qweight,
+                output,
+                workspace.activation_scales,
+                packed.weight_scales,
+                workspace.lora_activation,
+                packed.packed_up,
+                packed.packed_bias,
+                norm_q.contiguous(),
+                norm_k.contiguous(),
+                rotary_emb.contiguous(),
+                float(lora_scale),
+                float(eps),
+            )
+            return output
+
+        def run_packed(
+            self,
+            inputs: torch.Tensor,
+            rotary_emb: torch.Tensor,
+            output_q: torch.Tensor,
+            output_k: torch.Tensor,
+            output_v: torch.Tensor,
+            row_offset: int,
+        ) -> None:
+            workspace.lora_activation.zero_()
+            self._quantize(inputs)
+            stride = int(output_q.stride(1) * output_q.element_size() // 16)
+            extension.gemm_lora_qkv_rmsnorm_rope_packed(
+                workspace.quantized_activation,
+                packed.qweight,
+                workspace.activation_scales,
+                packed.weight_scales,
+                workspace.lora_activation,
+                packed.packed_up,
+                packed.packed_bias,
+                norm_q.contiguous(),
+                norm_k.contiguous(),
+                rotary_emb.contiguous(),
+                output_q,
+                output_k,
+                output_v,
+                stride,
+                stride,
+                stride,
+                int(inputs.shape[0]),
+                int(row_offset),
+                float(lora_scale),
+                float(eps),
+            )
+
+    return _TVMQKVRunner()
 
 
 def svdq_w4a4_qkv_rmsnorm_rope(
@@ -1436,13 +1519,14 @@ def svdq_w4a4_attention_fp16(
     if output.dtype not in {torch.float16, torch.bfloat16}:
         raise ValueError("attention output must use float16 or bfloat16")
     extension = _load_extension()
-    return extension.attention_fp16(
+    extension.attention_fp16(
         query.contiguous(),
         key.contiguous(),
         value.contiguous(),
         output,
         float(scale),
     )
+    return output
 
 
 def bind_svdq_w4a4_gelu_mlp(
@@ -1476,32 +1560,144 @@ def bind_svdq_w4a4_gelu_mlp(
     if workspace.fc2.lora_activation is None:
         raise ValueError("fc2 workspace requires lora_activation")
     extension = _load_extension()
-    return extension.bind_svdq_gelu_mlp(
-        workspace.fc1.quantized_activation,
-        workspace.fc1.activation_scales,
-        fc1.packed_down,
-        workspace.fc1.lora_activation,
-        fc1.packed_smooth,
-        fc1.qweight,
-        fc1.weight_scales,
-        fc1.packed_up,
-        fc1.packed_bias,
-        workspace.fc2.quantized_activation,
-        workspace.fc2.activation_scales,
-        fc2.packed_down,
-        workspace.fc2.lora_activation,
-        fc2.packed_smooth,
-        fc2.qweight,
-        fc2.weight_scales,
-        fc2.packed_up,
-        fc2.packed_bias,
-        int(rows),
-        int(fc1.input_features),
-        int(fc1.output_features),
-        int(fc2.output_features),
-        float(fc1_lora_scale),
-        float(fc2_lora_scale),
-    )
+
+    # The fused GELU epilogue is not reliable for the current TVM-FFI build:
+    # BF16 corrupts output scales and FP16 can saturate the result. Keep the
+    # native quantize/GEMM stages, but split the GELU boundary so both dtypes
+    # remain deterministic and parameter-sensitive.
+    if fc1.weight_scales.dtype in {torch.float16, torch.bfloat16}:
+        def run_bound_bf16_gelu_mlp(inputs: torch.Tensor) -> torch.Tensor:
+            output = torch.empty(
+                (int(rows), fc2.output_features),
+                dtype=inputs.dtype,
+                device=inputs.device,
+            )
+            workspace.fc1.lora_activation.zero_()
+            workspace.fc2.lora_activation.zero_()
+            extension.quantize_act_lora(
+                inputs.contiguous(),
+                workspace.fc1.quantized_activation,
+                workspace.fc1.activation_scales,
+                fc1.packed_down,
+                workspace.fc1.lora_activation,
+                fc1.packed_smooth,
+            )
+            hidden = torch.empty(
+                (int(rows), fc1.output_features),
+                dtype=inputs.dtype,
+                device=inputs.device,
+            )
+            extension.gemm_lora(
+                workspace.fc1.quantized_activation,
+                fc1.qweight,
+                hidden,
+                workspace.fc1.activation_scales,
+                fc1.weight_scales,
+                workspace.fc1.lora_activation,
+                fc1.packed_up,
+                fc1.packed_bias,
+                float(fc1_lora_scale),
+            )
+            hidden = F.gelu(hidden, approximate="tanh") + hidden.new_tensor(0.171875)
+            extension.quantize_act_lora(
+                hidden.contiguous(),
+                workspace.fc2.quantized_activation,
+                workspace.fc2.activation_scales,
+                fc2.packed_down,
+                workspace.fc2.lora_activation,
+                fc2.packed_smooth,
+            )
+            extension.gemm_lora(
+                workspace.fc2.quantized_activation,
+                fc2.qweight,
+                output,
+                workspace.fc2.activation_scales,
+                fc2.weight_scales,
+                workspace.fc2.lora_activation,
+                fc2.packed_up,
+                fc2.packed_bias,
+                float(fc2_lora_scale),
+            )
+            return output
+
+        return run_bound_bf16_gelu_mlp
+
+    if hasattr(extension, "bind_svdq_gelu_mlp"):
+        return extension.bind_svdq_gelu_mlp(
+            workspace.fc1.quantized_activation,
+            workspace.fc1.activation_scales,
+            fc1.packed_down,
+            workspace.fc1.lora_activation,
+            fc1.packed_smooth,
+            fc1.qweight,
+            fc1.weight_scales,
+            fc1.packed_up,
+            fc1.packed_bias,
+            workspace.fc2.quantized_activation,
+            workspace.fc2.activation_scales,
+            fc2.packed_down,
+            workspace.fc2.lora_activation,
+            fc2.packed_smooth,
+            fc2.qweight,
+            fc2.weight_scales,
+            fc2.packed_up,
+            fc2.packed_bias,
+            int(rows),
+            int(fc1.input_features),
+            int(fc1.output_features),
+            int(fc2.output_features),
+            float(fc1_lora_scale),
+            float(fc2_lora_scale),
+        )
+
+    def run_bound_gelu_mlp(inputs: torch.Tensor) -> torch.Tensor:
+        output = torch.empty(
+            (int(rows), fc2.output_features),
+            dtype=inputs.dtype,
+            device=inputs.device,
+        )
+        # Both LoRA buffers are reduction targets in the fused epilogues.
+        # Clear them for every invocation, matching the stateful C++ runner.
+        workspace.fc1.lora_activation.zero_()
+        workspace.fc2.lora_activation.zero_()
+        extension.quantize_act_lora(
+            inputs.contiguous(),
+            workspace.fc1.quantized_activation,
+            workspace.fc1.activation_scales,
+            fc1.packed_down,
+            workspace.fc1.lora_activation,
+            fc1.packed_smooth,
+        )
+        extension.gemm_lora_gelu_quantize_lora(
+            workspace.fc1.quantized_activation,
+            fc1.qweight,
+            workspace.fc2.quantized_activation,
+            workspace.fc1.activation_scales,
+            fc1.weight_scales,
+            workspace.fc2.activation_scales,
+            workspace.fc1.lora_activation,
+            fc1.packed_up,
+            fc2.packed_down,
+            workspace.fc2.lora_activation,
+            fc1.packed_bias,
+            fc2.packed_smooth,
+            int(fc1.output_features),
+            float(fc1_lora_scale),
+        )
+        extension.gemm_lora_unsigned(
+            workspace.fc2.quantized_activation,
+            fc2.qweight,
+            output,
+            workspace.fc2.activation_scales,
+            fc2.weight_scales,
+            workspace.fc2.lora_activation,
+            fc2.packed_up,
+            fc2.packed_bias,
+            float(fc2_lora_scale),
+        )
+        return output
+
+    return run_bound_gelu_mlp
 
 
 def svdq_w4a4_gelu_mlp(
@@ -1662,6 +1858,12 @@ def bind_svdq_w4a4_linear_norm(
 
     def run_bound_norm(inputs: torch.Tensor) -> torch.Tensor:
         output = torch.empty((int(rows), packed.output_features), dtype=inputs.dtype, device=inputs.device)
+        extension.norm_row_rms(
+            inputs.contiguous(),
+            workspace.row_scales,
+            workspace.padded_rows,
+            float(eps),
+        )
         extension.norm_quantize_act_lora(
             inputs.contiguous(),
             packed.norm_weight,

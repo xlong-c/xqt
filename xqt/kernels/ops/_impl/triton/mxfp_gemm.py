@@ -1,4 +1,4 @@
-"""MXFP (Microscaling Floating Point) GEMM kernels for Triton."""
+"""Legacy signed-integer block approximation GEMM kernels registered under MXFP names."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from xqt.kernels.ops.gemm.reference import dense_gemm_reference
 
 from xqt.core.errors import XQTBackendError
+from xqt.contracts.mxfp import MXFPQuantizedTensor
 from xqt.kernels.ops._impl.fp4_quant_common import dequantize_nvfp4_codes
 
 
@@ -120,7 +121,7 @@ def unpack_mxfp(
     block_size: int = 32,
     original_numel: int | None = None,
 ) -> torch.Tensor:
-    """Unpack MXFP format back to FP tensor.
+    """Unpack the signed-integer block approximation back to FP tensor.
 
     Args:
         packed: Packed mantissas
@@ -262,7 +263,31 @@ def gemm_mxfp_reference(
     activation: str | None = None,
     transpose_b: bool = True,
 ) -> torch.Tensor:
-    """Reference MXFP GEMM implementation."""
+    """Reference GEMM for the signed-integer block approximation."""
+    if b_scales.dtype == torch.uint8:
+        if mx_precision not in {4, 8}:
+            raise XQTBackendError(
+                "standard MXFP E8M0 scale bytes support only MXFP4 and MXFP8"
+            )
+        _, K = a.shape
+        padded_k = int(b_packed.shape[1]) * (2 if mx_precision == 4 else 1)
+        artifact = MXFPQuantizedTensor(
+            format_name=f"mxfp{mx_precision}",
+            storage=b_packed.to(device=a.device),
+            scale=b_scales.to(device=a.device),
+            logical_shape=(int(b_packed.shape[0]), int(K)),
+            padded_k=padded_k,
+        )
+        b_fp = artifact.dequantize(dtype=a.dtype)
+        if transpose_b:
+            b_fp = b_fp.t()
+        return dense_gemm_reference(
+            a,
+            b_fp,
+            bias,
+            activation=activation,
+            transpose_b=False,
+        )
     _, K = a.shape
     if transpose_b:
         b_fp = unpack_mxfp(
@@ -299,8 +324,12 @@ def dequantize_mxfp_weight_triton(
     cols: int,
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    """Decode packed MXFP weights into a dense CUDA tensor using Triton."""
+    """Decode approximate signed-integer weights into a dense CUDA tensor."""
 
+    if scales.dtype == torch.uint8:
+        raise XQTBackendError(
+            "standard MXFP E8M0 scale bytes are unsupported by the integer approximation kernel"
+        )
     _require_triton()
     _require_cuda_tensors(packed, scales)
     scale_tensor = scales.to(device=packed.device, dtype=torch.float32)

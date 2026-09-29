@@ -9,6 +9,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 from xqt.core.errors import XQTBackendError
 from xqt.runtime import CudaGraphDecodeSession
+from xqt.runtime.graph_decode import _validate_model
 
 
 requires_cuda = pytest.mark.skipif(
@@ -30,6 +31,35 @@ def _tiny_llama() -> nn.Module:
     )
     model = LlamaForCausalLM(config)
     return model.eval().to(device="cuda", dtype=torch.bfloat16)
+
+
+def _tiny_hyquant_llama() -> nn.Module:
+    torch.manual_seed(17)
+    config = LlamaConfig(
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+    )
+    return LlamaForCausalLM(config).eval().to(device="cuda", dtype=torch.bfloat16)
+
+
+def test_graph_decode_rejects_non_divisible_gqa_before_backend_setup() -> None:
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=3,
+    )
+    model = LlamaForCausalLM(config).eval()
+
+    with pytest.raises(XQTBackendError, match="divisible by num_key_value_heads"):
+        _validate_model(model)
 
 
 @requires_cuda
@@ -117,6 +147,54 @@ def test_graph_decode_runs_with_fused_norms_enabled() -> None:
 
     assert result.generated_tokens == 8
     assert result.captured_graphs == 1
+
+
+@requires_cuda
+@pytest.mark.parametrize("kv_quant", ["hyquant", "hyquant_oscar"])
+def test_hyquant_decode_slides_window_and_flushes_staging(kv_quant: str) -> None:
+    model = _tiny_hyquant_llama()
+    input_ids = torch.randint(0, 200, (1, 8), device="cuda")
+    session = CudaGraphDecodeSession(
+        model,
+        max_cache_len=64,
+        fuse_norms=False,
+        kv_quant=kv_quant,
+        hyquant_window_size=4,
+        hyquant_top_ratio=0.5,
+        hyquant_staging_size=4,
+        attention_splits=4,
+    )
+
+    session.prefill(input_ids)
+    assert session.captured_graphs == 0
+    assert (
+        session._hyquant_quant_len,
+        session._hyquant_topk_len,
+        session._hyquant_staging_len,
+        session._hyquant_win_len,
+        session.length,
+    ) == (2, 2, 0, 4, 8)
+
+    tokens = session.decode_batch(11)
+
+    assert tokens.numel() == 11
+    assert session.decode_steps == 11
+    assert (
+        session._hyquant_quant_len
+        + session._hyquant_topk_len
+        + session._hyquant_staging_len
+        + session._hyquant_win_len
+        == session.length
+    ), (
+        session._hyquant_quant_len,
+        session._hyquant_topk_len,
+        session._hyquant_staging_len,
+        session._hyquant_win_len,
+        session.length,
+        session.decode_steps,
+    )
+    assert session._hyquant_staging_len == 3
+    assert session._hyquant_win_len == 4
 
 
 def _quantized_mlp_llama() -> nn.Module:

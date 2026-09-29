@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from types import SimpleNamespace
 
 from xqt.core.errors import XQTBackendError
 from xqt.runtime.graph_decode import CudaGraphDecodeSession
@@ -17,6 +18,32 @@ from tests.runtime.test_graph_decode import _tiny_llama
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="spec decode requires CUDA"
 )
+
+
+@pytest.mark.parametrize("eos,expected,accepted", [(3, [1, 2, 3], 2), (5, [1, 2, 3, 4, 5], 3)])
+def test_emitted_acceptance_excludes_post_eos_and_bonus(
+    eos: int, expected: list[int], accepted: int
+) -> None:
+    """Exercise the real acceptance loop with a deterministic CPU verifier."""
+    spec = object.__new__(SpecDecodeSession)
+    spec._session = SimpleNamespace(prefill=lambda ids: 1)
+    spec._max_cache_len = 64
+    spec._rows = 4
+    spec._k = 3
+    spec._drafter = SimpleNamespace(draft=lambda k: [2, 3, 4][:k], observe=lambda tokens: None)
+    spec._window_cpu = torch.zeros(4, 1, dtype=torch.long)
+    spec._window = torch.zeros_like(spec._window_cpu)
+    spec._pos = torch.zeros(1, dtype=torch.long)
+    spec._valid_lens = torch.zeros(4, dtype=torch.int32)
+    spec._lens_offsets = torch.arange(1, 5, dtype=torch.int32)
+    spec._graphs = [SimpleNamespace(replay=lambda: None)]
+    spec._logits_out = torch.zeros(4, 6)
+    spec._logits_out[torch.arange(4), torch.arange(2, 6)] = 1
+    tokens, stats = spec.generate(torch.zeros(1, 3, dtype=torch.long), max_new_tokens=8, eos_token_ids=(eos,))
+    assert tokens == expected
+    assert stats["accepted_draft_tokens"] == 3
+    assert stats["emitted_accepted_draft_tokens"] == accepted
+    assert stats["mean_emitted_accepted_per_step"] == accepted
 
 
 def test_prompt_lookup_drafter_continues_ngram() -> None:
@@ -164,16 +191,27 @@ def test_spec_decode_truncate_keeps_window_in_bounds() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("kv_quant", ["int8", "int4"])
-def test_spec_rejects_quantized_kv(kv_quant: str) -> None:
-    """The rows attention kernel takes no k_scale/v_scale, so a quantized cache
-    can only be rejected up front."""
+@pytest.mark.parametrize(
+    "kv_quant,int8_activations,rejected",
+    [("int8", True, False), ("int8", False, True), ("int4", True, True)],
+)
+def test_spec_quantized_kv_contract(
+    kv_quant: str, int8_activations: bool, rejected: bool
+) -> None:
+    """Validated INT8 rows verification and explicit unsupported boundaries."""
 
     model = _tiny_llama()
     session = CudaGraphDecodeSession(
-        model, max_cache_len=64, fuse_norms=False, kv_quant=kv_quant
+        model,
+        max_cache_len=64,
+        fuse_norms=False,
+        kv_quant=kv_quant,
+        int8_activations=int8_activations,
     )
-    with pytest.raises(XQTBackendError, match="kv_quant='none'"):
+    if rejected:
+        with pytest.raises(XQTBackendError):
+            SpecDecodeSession(session, draft_tokens=1)
+    else:
         SpecDecodeSession(session, draft_tokens=1)
 
 
@@ -263,4 +301,26 @@ def test_verify_numerics_match_single_step(int8_activations: bool) -> None:
 
     assert stats["drafted_tokens"] == 0
     assert len(tokens) == len(reference)
+    assert tokens == reference
+
+
+@requires_cuda
+def test_verify_int8_kv_matches_single_step_with_true_int8_activations() -> None:
+    model = _tiny_llama()
+    torch.manual_seed(17)
+    input_ids = torch.randint(0, 200, (1, 12), device="cuda")
+
+    def build() -> CudaGraphDecodeSession:
+        return CudaGraphDecodeSession(
+            model,
+            max_cache_len=96,
+            fuse_norms=False,
+            int8_activations=True,
+            kv_quant="int8",
+        )
+
+    reference = build().generate(input_ids, max_new_tokens=12).token_ids
+    spec = SpecDecodeSession(build(), draft_tokens=1, drafter=NullDrafter())
+    tokens, stats = spec.generate(input_ids, max_new_tokens=12, eos_token_ids=())
+    assert stats["drafted_tokens"] == 0
     assert tokens == reference

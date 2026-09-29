@@ -35,15 +35,20 @@ Microbenchmarks (``round_profile``, ``bandwidth``) are recorded for
 Routes
 ------
 ``w4a8_kv8_graph``  the target baseline: true-INT8 activations + INT8 KV
-``w4a8_kv0_graph``  true-INT8 activations + bf16 KV. This is the apples-to-apples
-                    partner for the spec route, which can only read bf16 KV
-                    (``decode_attention_rows_forward_triton`` takes no
-                    k_scale/v_scale -- see ``SpecDecodeSession.__init__``)
-``w4a8_spec_k5``    DSpark speculative decode, 8-row verify, bf16 KV
+``w4a8_kv0_graph``  true-INT8 activations + bf16 KV
+``w4a8_spec_k5``    legacy lightweight DSpark speculative decode, 8-row verify
 
-The KV-quantization asymmetry between the baseline and the spec route is real
-and is recorded in ``notes`` rather than hidden; it favours the baseline, so the
-spec speedup reported here is conservative.
+The ``--drafter official`` route uses the released MiniCPM5 DSpark checkpoint
+and captures target layers ``[1, 10, 20, 30, 39]``. It is the correctness and
+acceptance reference for the target-context + Markov architecture, but its
+current PyTorch eager draft body is not a throughput route yet. Use
+``--drafter causal`` for the XDL-trained causal checkpoint and its graphified
+draft body. Use ``--drafter legacy`` only for comparison with the earlier one-hidden-state
+experiment, or ``--drafter none`` for baseline-only measurements.
+
+The verifier now supports both ``kv_quant="none"`` and token-wise
+``kv_quant="int8"`` when true INT8 activations are enabled. Each speculative
+route is therefore compared against the baseline with the same KV policy.
 
 Results go to ``artifacts/xqt/inference/minicpm5-2b/longctx_benchmark.json``.
 """
@@ -62,7 +67,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 import examples.xqt_models.minicpm5_2b_graph_decode as gd
 from xqt.model.minicpm5 import (
@@ -72,8 +77,14 @@ from xqt.model.minicpm5 import (
     quantize_minicpm5,
     quantize_minicpm5_lm_head_w4,
 )
+from xqt.contracts.weight_only import AWQGPTQWeightOnlyLinear
 from xqt.model.minicpm5_chat import render_translation_input_ids
+from xqt.model.dspark_draft import DSparkDraftModel
 from xqt.runtime import CudaGraphDecodeSession, DSparkDrafter, SpecDecodeSession
+from xqt.runtime.dspark_session import (
+    DSparkSpecDecodeSession,
+    GraphDSparkSpecDecodeSession,
+)
 
 XQT_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = XQT_ROOT.parent
@@ -81,16 +92,27 @@ XDL_ROOT = WORKSPACE_ROOT / "xdl"
 MODEL_PATH = WORKSPACE_ROOT / "downloads" / "MiniCPM5-2B-bf16"
 EVIDENCE_DIR = WORKSPACE_ROOT / "data" / "long_context_eval"
 DSPARK_CKPT = WORKSPACE_ROOT / "artifacts" / "dspark_minicpm5_2b" / "dspark_drafter.pt"
+OFFICIAL_DSPARK_CKPT = WORKSPACE_ROOT / "downloads" / "MiniCPM5-2B-DSpark"
+CAUSAL_DSPARK_CKPT = (
+    WORKSPACE_ROOT / "artifacts" / "dspark_restart" / "w4_causal5" / "epoch_05"
+)
 ARTIFACT_DIR = WORKSPACE_ROOT / "artifacts" / "xqt" / "inference" / "minicpm5-2b"
 OUTPUT = ARTIFACT_DIR / "longctx_benchmark.json"
 
 DEVICE = torch.device("cuda")
 MAX_CACHE_LEN = 16384
-MAX_NEW_TOKENS = 2048
+# The manifest corpus was built so that ``prompt + 512 generated + 8 verify rows``
+# lands exactly on each round context length (en_16k: 15864 + 512 + 8 = 16384).
+# Raising this past 512 makes en_16k exceed max_cache_len and the loader refuses.
+MAX_NEW_TOKENS = 512
 EOS_TOKEN_IDS = (1, 130073)
 SPLIT_K = 5
-DOCUMENTS = ("en_1715", "en_8192", "en_16384", "book_8192")
-ROUND_CONTEXTS = (1715, 4096, 8192, 16384)
+OFFICIAL_DSPARK_LAYERS = (1, 10, 20, 30, 39)
+# Document names must match data/long_context_eval/manifest.json exactly; the
+# builder records prompt targets so that prompt + 512 generated + 8 verify rows
+# lands on the round context length. The bench measures the full manifest set.
+DOCUMENTS = ("en_2k", "en_4k", "en_8k", "en_16k", "book_2k")
+ROUND_CONTEXTS = (2048, 4096, 8192, 16384)
 ROUND_REPEATS = 20
 STEADY_BATCH = 32
 
@@ -103,9 +125,9 @@ NOTES = [
     "and exists only for continuity with the recorded 347.5 tok/s figure.",
     "round_profile and bandwidth blocks are microbenchmarks kept for "
     "explanation; they are not end-to-end speedups.",
-    "The baseline reads an INT8 KV cache while the spec route can only read "
-    "bf16 KV, so the baseline is measured in its strongest configuration. The "
-    "spec speedup is therefore conservative.",
+    "The INT8-KV speculative route is enabled only with true INT8 activations, "
+    "the combination validated for greedy parity; packed INT4/HyQuant verifier "
+    "routes remain out of scope.",
     "Prompts are rendered by xqt.model.minicpm5_chat, which fixes a double-BOS "
     "bug in the pre-2026-09-17 scripts (the ChatML template already emits BOS "
     "and the tokenizer added a second one). The legacy prompt is 1715 tokens "
@@ -113,6 +135,12 @@ NOTES = [
     "minicpm5_2b_prefill_ab.py reaches 4096 tokens by tiling one document and "
     "is not long-context evidence; the documents here use distinct sources and "
     "the builder asserts it.",
+    "The official DSpark route is currently an eager correctness/acceptance "
+    "reference: its draft context attention is not CUDA-graphed and must not be "
+    "reported as a TPS improvement until a graphified draft benchmark exists.",
+    "The causal DSpark route is an experimental graph adapter. Its adapter check "
+    "must pass, but target-stream agreement is reported independently; a causal "
+    "run with agreement below 1.0 is a negative result, not a speedup claim.",
 ]
 
 
@@ -218,6 +246,66 @@ def _build_model() -> tuple[Any, Any, Any]:
     return tokenizer, quantized, head
 
 
+def _load_cached_model(cache_path: Path) -> tuple[Any, Any, Any]:
+    """Hydrate a previously serialized W4 model without recalibration.
+
+    The cache is an explicit benchmark input, never an implicit fallback.  It
+    stores canonical AWQ storage and the quantized lm head on CPU; rebuilding
+    the model shell keeps non-persistent rotary buffers and runtime wrappers
+    out of the serialized format.
+    """
+
+    if not cache_path.is_file():
+        raise SystemExit(f"model cache does not exist: {cache_path}")
+    saved = torch.load(cache_path, map_location="cpu", weights_only=False, mmap=True)
+    if not isinstance(saved, dict) or not isinstance(saved.get("model"), dict):
+        raise SystemExit(f"invalid MiniCPM5 model cache: {cache_path}")
+    config = AutoConfig.from_pretrained(MODEL_PATH, local_files_only=True)
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    # Rotary frequency buffers are non-persistent and absent from state_dict.
+    model.model.rotary_emb = type(model.model.rotary_emb)(
+        config=config, device=torch.device("cpu")
+    )
+    state = saved["model"]
+    mapped = {
+        key: value
+        for key, value in state.items()
+        if ".decode." not in key and ".storage." not in key
+    }
+    for key, qweight in state.items():
+        if not key.endswith(".storage.quantized_weight"):
+            continue
+        name = key.removesuffix(".storage.quantized_weight")
+        scale = state[name + ".storage.weight_scale"]
+        bias = state.get(name + ".storage.bias")
+        storage = AWQGPTQWeightOnlyLinear(
+            qweight,
+            scale,
+            bias=bias,
+            input_features=qweight.shape[1] * 2,
+            output_features=qweight.shape[0],
+            group_size=64,
+            padded_input_features=qweight.shape[1] * 2,
+            bits=4,
+            method="awq",
+        )
+        parent, _, attribute = name.rpartition(".")
+        setattr(model.get_submodule(parent), attribute, storage)
+        mapped[name + ".quantized_weight"] = qweight
+        mapped[name + ".weight_scale"] = scale
+        if bias is not None:
+            mapped[name + ".bias"] = bias
+    model.load_state_dict(mapped, assign=True, strict=True)
+    runtime = materialize_minicpm5_weight_only_runtime(model.cuda(), engine="cuda").eval()
+    head = saved.get("head")
+    if head is None:
+        raise SystemExit(f"model cache has no quantized lm head: {cache_path}")
+    head = head.cuda().eval()
+    tokenizer = AutoTokenizer.from_pretrained(str(MODEL_PATH), local_files_only=True)
+    return tokenizer, runtime, head
+
+
 def _weight_bytes(model: torch.nn.Module) -> tuple[int, dict[str, int]]:
     total = 0
     parts: dict[str, int] = {}
@@ -310,12 +398,20 @@ def _run_baseline(
 def _run_spec(
     session: CudaGraphDecodeSession,
     input_ids: torch.Tensor,
-    drafter: DSparkDrafter,
+    drafter: Any,
     *,
     k: int,
     max_new_tokens: int,
+    official: bool = False,
+    graphified: bool = False,
 ) -> dict[str, Any]:
-    spec = SpecDecodeSession(session, draft_tokens=k, drafter=drafter)
+    spec = (
+        GraphDSparkSpecDecodeSession(session, drafter, draft_tokens=k)
+        if graphified
+        else DSparkSpecDecodeSession(session, drafter, draft_tokens=k)
+        if official
+        else SpecDecodeSession(session, draft_tokens=k, drafter=drafter)
+    )
     spec.generate(input_ids, max_new_tokens=max_new_tokens, eos_token_ids=EOS_TOKEN_IDS)
 
     ttft_ms = statistics.median(_timed_prefill(session, input_ids))
@@ -331,7 +427,8 @@ def _run_spec(
     decode_seconds = max(e2e_ms - ttft_ms, 1e-9) / 1000.0
 
     steps = max(int(stats["verify_steps"]), 1)
-    accepted = int(stats["accepted_draft_tokens"])
+    verified_accepted = int(stats["accepted_draft_tokens"])
+    accepted = int(stats.get("emitted_accepted_draft_tokens", verified_accepted))
     drafted = int(stats["drafted_tokens"])
     return {
         "token_ids": tokens,
@@ -346,11 +443,15 @@ def _run_spec(
             "rows": spec._rows,
             "verify_steps": steps,
             "drafted_tokens": drafted,
-            "accepted_draft_tokens": accepted,
+            "accepted_draft_tokens": verified_accepted,
+            "emitted_accepted_draft_tokens": accepted,
+            "verified_accept_rate": verified_accepted / drafted if drafted else 0.0,
             "accept_rate": accepted / drafted if drafted else 0.0,
             "tau": 1.0 + accepted / steps,
             "mean_accepted_per_step": accepted / steps,
+            "mean_verified_accepted_per_step": verified_accepted / steps,
         },
+        "draft_adapter_checks": stats.get("draft_adapter_checks", []),
         "peak_vram_bytes": torch.cuda.max_memory_allocated(DEVICE),
         "reserved_vram_bytes": torch.cuda.max_memory_reserved(DEVICE),
     }
@@ -406,11 +507,48 @@ def main() -> None:
     parser.add_argument("--documents", default=",".join(DOCUMENTS))
     parser.add_argument("--max-new-tokens", type=int, default=MAX_NEW_TOKENS)
     parser.add_argument("--max-cache-len", type=int, default=MAX_CACHE_LEN)
+    parser.add_argument(
+        "--spec-k",
+        type=int,
+        default=SPLIT_K,
+        help=f"number of draft tokens to verify (default: {SPLIT_K})",
+    )
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument(
+        "--model-cache",
+        type=Path,
+        default=None,
+        help="hydrate a serialized W4 model and skip AWQ calibration",
+    )
+    parser.add_argument(
+        "--drafter",
+        choices=("official", "causal", "legacy", "none"),
+        default="legacy",
+        help="speculative drafter implementation; official is the released "
+        "checkpoint, causal is the graphified XDL-trained checkpoint",
+    )
+    parser.add_argument(
+        "--causal-checkpoint",
+        type=Path,
+        default=CAUSAL_DSPARK_CKPT,
+        help="causal DSpark checkpoint directory used by --drafter causal",
+    )
+    parser.add_argument(
+        "--causal-draft-mode",
+        choices=("graph", "eager"),
+        default="graph",
+        help="causal draft execution mode; eager is a correctness control",
+    )
+    parser.add_argument(
+        "--causal-activation",
+        choices=("w4a8", "w4a16"),
+        default="w4a8",
+        help="activation path for --drafter causal; w4a16 isolates draft parity",
+    )
     parser.add_argument(
         "--skip-spec",
         action="store_true",
-        help="run baselines only (useful when no drafter checkpoint exists)",
+        help="deprecated alias for --drafter none",
     )
     parser.add_argument(
         "--skip-round-profile",
@@ -418,6 +556,8 @@ def main() -> None:
         help="skip the T_round(ctx) microbenchmark",
     )
     args = parser.parse_args()
+    if not 1 <= args.spec_k <= 7:
+        raise SystemExit("--spec-k must be in [1, 7]")
 
     documents = [name for name in args.documents.split(",") if name]
     for name in documents:
@@ -426,6 +566,7 @@ def main() -> None:
     if args.max_cache_len < args.max_new_tokens + 64:
         raise SystemExit("max_cache_len must leave room for the generation")
 
+    cache_path = args.model_cache.resolve() if args.model_cache is not None else None
     provenance = {
         "schema": "xqt.bench.v2",
         "command": _command_line(),
@@ -439,10 +580,17 @@ def main() -> None:
         "triton": _triton_version(),
         "gpu": torch.cuda.get_device_name(0),
         "device_count": torch.cuda.device_count(),
+        "model_cache": str(cache_path) if cache_path is not None else None,
+        "model_cache_sha256": _sha256_file(cache_path) if cache_path is not None else None,
+        "drafter": "none" if args.skip_spec else args.drafter,
     }
 
-    print(f"[longctx] building model from {MODEL_PATH} ...", flush=True)
-    tokenizer, runtime, head = _build_model()
+    if cache_path is None:
+        print(f"[longctx] building model from {MODEL_PATH} ...", flush=True)
+        tokenizer, runtime, head = _build_model()
+    else:
+        print(f"[longctx] hydrating model cache {cache_path} ...", flush=True)
+        tokenizer, runtime, head = _load_cached_model(cache_path)
     _free_cuda()
 
     cfg = runtime.config
@@ -468,7 +616,7 @@ def main() -> None:
             "documents": documents,
             "max_cache_len": args.max_cache_len,
             "max_new_tokens": args.max_new_tokens,
-            "spec_k": SPLIT_K,
+            "spec_k": args.spec_k,
             "eos_token_ids": list(EOS_TOKEN_IDS),
             "steady_batch": STEADY_BATCH,
             "round_contexts": list(ROUND_CONTEXTS),
@@ -495,14 +643,41 @@ def main() -> None:
     baselines: dict[str, list[int]] = {}
 
     drafter = None
-    if not args.skip_spec:
+    official_drafter = False
+    causal_drafter = False
+    drafter_name = "none" if args.skip_spec else args.drafter
+    if drafter_name == "official":
+        if not OFFICIAL_DSPARK_CKPT.is_dir():
+            raise SystemExit(f"official DSpark checkpoint not found: {OFFICIAL_DSPARK_CKPT}")
+        print(f"[longctx] loading official drafter {OFFICIAL_DSPARK_CKPT}", flush=True)
+        drafter = DSparkDraftModel.from_pretrained(
+            OFFICIAL_DSPARK_CKPT, device=DEVICE, dtype=torch.bfloat16
+        )
+        official_drafter = True
+    elif drafter_name == "causal":
+        causal_path = args.causal_checkpoint.resolve()
+        if not causal_path.is_dir():
+            raise SystemExit(f"causal DSpark checkpoint not found: {causal_path}")
+        print(f"[longctx] loading causal DSpark {causal_path}", flush=True)
+        drafter = DSparkDraftModel.from_pretrained(
+            causal_path, device=DEVICE, dtype=torch.bfloat16, allow_causal=True
+        )
+        if not bool(getattr(drafter.config, "causal_draft", False)):
+            raise SystemExit(f"checkpoint is not marked causal_draft: {causal_path}")
+        causal_drafter = True
+        provenance["drafter_checkpoint"] = str(causal_path)
+        model_file = causal_path / "model.safetensors"
+        provenance["drafter_checkpoint_sha256"] = (
+            _sha256_file(model_file) if model_file.is_file() else None
+        )
+    elif drafter_name == "legacy":
         if DSPARK_CKPT.exists():
-            print(f"[longctx] loading drafter {DSPARK_CKPT}", flush=True)
+            print(f"[longctx] loading legacy drafter {DSPARK_CKPT}", flush=True)
             drafter = DSparkDrafter.from_checkpoint(
                 DSPARK_CKPT, device=DEVICE, dtype=torch.bfloat16, conf_threshold=0.05
             )
         else:
-            print(f"[longctx] no drafter at {DSPARK_CKPT}; spec route skipped", flush=True)
+            raise SystemExit(f"legacy drafter checkpoint not found: {DSPARK_CKPT}")
 
     input_ids_by_doc: dict[str, torch.Tensor] = {}
     for name in documents:
@@ -533,27 +708,73 @@ def main() -> None:
         result["documents"][name]["rendered_prompt_tokens"] = len(ids)
         print(f"[longctx] {name}: {len(ids)} prompt tokens", flush=True)
 
-    spec_session = None
     for name in documents:
         input_ids = input_ids_by_doc[name]
-        for route, kv_quant in (("w4a8_kv8_graph", "int8"), ("w4a8_kv0_graph", "none")):
+        if causal_drafter and args.causal_activation == "w4a16":
+            route_specs = (("w4a16_kv0_graph", "none", False),)
+        else:
+            route_specs = (
+                ("w4a8_kv8_graph", "int8", True),
+                ("w4a8_kv0_graph", "none", True),
+            )
+        for route, kv_quant, use_int8_activations in route_specs:
             print(f"[longctx] {name} :: {route} ...", flush=True)
             session = CudaGraphDecodeSession(
                 runtime,
                 max_cache_len=args.max_cache_len,
                 lm_head=head,
-                int8_activations=True,
+                int8_activations=use_int8_activations,
                 kv_quant=kv_quant,
                 attention_splits=16,
+                capture_layer_ids=(
+                    OFFICIAL_DSPARK_LAYERS
+                    if (official_drafter or causal_drafter)
+                    else None
+                ),
             )
             out = _run_baseline(
                 session, input_ids, max_new_tokens=args.max_new_tokens
             )
             result["runs"][f"{name}::{route}"] = _finalize(out, baselines, name)
-            if route == "w4a8_kv0_graph":
-                spec_session = session
-            else:
-                del session
+            if drafter is not None:
+                drafter_label = (
+                    "official"
+                    if official_drafter
+                    else "causal"
+                    if causal_drafter
+                    else "legacy"
+                )
+                spec_route = (
+                    f"{route.replace('_graph', '')}_{drafter_label}_spec_k"
+                    f"{args.spec_k}"
+                )
+                print(f"[longctx] {name} :: {spec_route} ...", flush=True)
+                spec_out = _run_spec(
+                    session,
+                    input_ids,
+                    drafter,
+                    k=(
+                        args.spec_k
+                        if not (official_drafter or causal_drafter)
+                        else min(args.spec_k, drafter.config.block_size)
+                    ),
+                    max_new_tokens=args.max_new_tokens,
+                    official=official_drafter or causal_drafter,
+                    graphified=causal_drafter and args.causal_draft_mode == "graph",
+                )
+                result["runs"][f"{name}::{spec_route}"] = _finalize(
+                    spec_out, baselines, name
+                )
+                print(
+                    f"[longctx]   spec_ttft={spec_out['ttft_ms']:.1f}ms "
+                    f"e2e={spec_out['e2e_ms']:.0f}ms "
+                    f"decode={spec_out['decode_tokens_per_second']:.1f} tok/s "
+                    f"tau={spec_out['spec']['tau']:.3f} "
+                    f"acc={spec_out['spec']['accept_rate']:.2%} "
+                    f"round={spec_out['round_ms']:.3f}ms",
+                    flush=True,
+                )
+            del session
             _free_cuda()
             print(
                 f"[longctx]   ttft={out['ttft_ms']:.1f}ms e2e={out['e2e_ms']:.0f}ms "
@@ -562,29 +783,6 @@ def main() -> None:
                 f"peak={out['peak_vram_bytes'] / 1e9:.2f}GB",
                 flush=True,
             )
-
-        if drafter is not None and spec_session is not None:
-            print(f"[longctx] {name} :: w4a8_spec_k{SPLIT_K} ...", flush=True)
-            out = _run_spec(
-                spec_session,
-                input_ids,
-                drafter,
-                k=SPLIT_K,
-                max_new_tokens=args.max_new_tokens,
-            )
-            result["runs"][f"{name}::w4a8_spec_k{SPLIT_K}"] = _finalize(
-                out, baselines, name
-            )
-            print(
-                f"[longctx]   ttft={out['ttft_ms']:.1f}ms e2e={out['e2e_ms']:.0f}ms "
-                f"decode={out['decode_tokens_per_second']:.1f} tok/s "
-                f"tau={out['spec']['tau']:.3f} acc={out['spec']['accept_rate']:.2%} "
-                f"round={out['round_ms']:.3f}ms",
-                flush=True,
-            )
-        del spec_session
-        spec_session = None
-        _free_cuda()
 
     if not args.skip_round_profile and drafter is not None:
         print("[longctx] round profile ...", flush=True)
@@ -596,8 +794,22 @@ def main() -> None:
             int8_activations=True,
             kv_quant="none",
             attention_splits=16,
+            capture_layer_ids=(
+                OFFICIAL_DSPARK_LAYERS
+                if (official_drafter or causal_drafter)
+                else None
+            ),
         )
-        probe = SpecDecodeSession(session, draft_tokens=SPLIT_K, drafter=drafter)
+        if causal_drafter and args.causal_draft_mode == "graph":
+            probe = GraphDSparkSpecDecodeSession(
+                session, drafter, draft_tokens=args.spec_k
+            )
+        elif official_drafter or causal_drafter:
+            probe = DSparkSpecDecodeSession(
+                session, drafter, draft_tokens=args.spec_k
+            )
+        else:
+            probe = SpecDecodeSession(session, draft_tokens=args.spec_k, drafter=drafter)
         probe.generate(
             input_ids_by_doc[profile_doc],
             max_new_tokens=args.max_new_tokens,

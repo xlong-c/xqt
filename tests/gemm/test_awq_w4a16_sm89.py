@@ -21,6 +21,8 @@ from xqt.kernels.ops._impl.gemm_backends.sm89.awq_w4a16_decode_sm89 import (
     sm89_awq_w4a16_decode_executor,
 )
 from xqt.kernels.ops._impl.cuda.awq_w4a16_sm89 import (
+    bind_awq_w4a8_decode,
+    bind_awq_w4a8_decode_bias,
     bind_awq_w4a16_decode,
     native_awq_w4a16_available,
     native_awq_w4a16_version,
@@ -194,8 +196,92 @@ def test_bound_runner_matches_executor_and_reports_v2() -> None:
     )
 
     assert native_awq_w4a16_available(build=True)
-    assert native_awq_w4a16_version() == "xqt-awq-w4a16-sm89-v2"
+    assert native_awq_w4a16_version() == "xqt-awq-w4a16-w4a8-sm89-v4"
     torch.testing.assert_close(bound(activation), expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_w4a8_four_row_kernel_matches_independent_rows(has_residual: bool) -> None:
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires sm_89")
+    rows = 4
+    dtype = torch.bfloat16
+    canonical = _to_cuda(_weight())
+    prepacked = prepack_sm89_awq_w4a16_decode(canonical)
+    spec = _spec(rows=rows, dtype=dtype, bias=has_residual)
+    qweight, scales, _ = prepare_sm89_awq_w4a16_decode_parameters(
+        prepacked, spec=spec, dtype=dtype
+    )
+    inputs = torch.randint(-127, 128, (rows, 128), device="cuda", dtype=torch.int8)
+    activation_scales = torch.rand(rows, device="cuda", dtype=torch.float32) * 0.02
+
+    if has_residual:
+        many_rows = bind_awq_w4a8_decode_bias(
+            qweight,
+            scales,
+            rows=rows,
+            input_features=128,
+            output_features=64,
+            dtype=dtype,
+            device=torch.device("cuda"),
+        )
+        one_row = bind_awq_w4a8_decode_bias(
+            qweight,
+            scales,
+            rows=1,
+            input_features=128,
+            output_features=64,
+            dtype=dtype,
+            device=torch.device("cuda"),
+        )
+        initial = torch.randn((rows, 64), device="cuda", dtype=dtype)
+        actual = initial.clone()
+        many_rows(inputs, activation_scales, actual)
+        expected = torch.cat(
+            [
+                initial[row : row + 1].clone().contiguous()
+                for row in range(rows)
+            ]
+        )
+        for row in range(rows):
+            one_row(
+                inputs[row : row + 1],
+                activation_scales[row : row + 1],
+                expected[row : row + 1],
+            )
+    else:
+        many_rows = bind_awq_w4a8_decode(
+            qweight,
+            scales,
+            rows=rows,
+            input_features=128,
+            output_features=64,
+            dtype=dtype,
+            device=torch.device("cuda"),
+        )
+        one_row = bind_awq_w4a8_decode(
+            qweight,
+            scales,
+            rows=1,
+            input_features=128,
+            output_features=64,
+            dtype=dtype,
+            device=torch.device("cuda"),
+        )
+        actual = many_rows(inputs, activation_scales)
+        expected = torch.cat(
+            [
+                one_row(
+                    inputs[row : row + 1],
+                    activation_scales[row : row + 1],
+                )
+                for row in range(rows)
+            ],
+            dim=0,
+        )
+
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

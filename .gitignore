@@ -38,15 +38,6 @@ MANIFEST
 /runs
 /runs/
 
-# Curated XQT benchmark evidence. Keep the artifact tree ignored by default,
-# but allow the audited SVDQuant parity records used by long-term docs.
-!research/xqt-gemm/artifacts/
-research/xqt-gemm/artifacts/*
-!research/xqt-gemm/artifacts/2026-08-13-sm89-svdq-norm-runner/
-!research/xqt-gemm/artifacts/2026-08-13-sm89-svdq-norm-runner/result.json
-!research/xqt-gemm/artifacts/2026-08-13-sm89-svdq-official-mlp-parity-v1/
-!research/xqt-gemm/artifacts/2026-08-13-sm89-svdq-official-mlp-parity-v1/result.json
-
 # Local data and download caches
 /data
 /data/
@@ -57,13 +48,14 @@ research/xqt-gemm/artifacts/*
 xqt/kernels/ops/_impl/cute/build/
 
 # 生成产物 (研究/冒烟输出)
-outputs/
+# 外层工作区资产以软链形式挂入本仓库; 同时列出无斜杠形式, 否则 git 不会忽略软链.
+/outputs
+/outputs/
 
 # Agent 工具目录中的技能软链 (skills/ 是唯一实体来源)
 /.claude/skills/
 /.codex/skills/
+/.codebase-memory/
 
-# research/ 已拆为独立仓库 /root/workspace/research; 以软链形式挂入本仓库.
-# 必须同时列出无斜杠形式, 否则 git 不忽略软链.
-/research
-/research/
+# research/ 是 mylearn 内的独立仓库 (mylearn/research); 经 third_party 软链挂入,
+# 由上面的 third_party/ 规则整体忽略.

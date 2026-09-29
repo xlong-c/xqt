@@ -2,7 +2,7 @@
 
 本文定义 `xqt.kernels` 的系统边界, 分层模型和调用契约. 它是 `XQT` 架构层事实源之一, 承接 `sglang.kernels` (RFC #29630) 的设计, 适配 `XQT` 只关注模型本身的约束.
 
-> 修改指导 (research): [GUIDE](../../../research/xqt-quant-inference-architecture/GUIDE.md), [TODO](../../../research/xqt-inference-optimization/README.md).
+> 修改指导 (research): [GUIDE](../../../third_party/research/xqt-quant-inference-architecture/GUIDE.md), [TODO](../../../third_party/research/xqt-inference-optimization/README.md).
 
 ## 负责什么
 
@@ -419,7 +419,7 @@ xqt.nn facade / torch module
 | `TILELANG` | `xqt.kernels.ops._impl.tilelang.attention:fused_attention_forward_tilelang` | 是 | prefill 后端, 不支持 GQA |
 | `SAGE` | `xqt.kernels.ops._impl.triton.sage_attention:sage_attention_forward_triton` | **否 (显式 opt-in)** | SageAttention-v1 风格 INT8 QK / FP16 PV |
 
-`KernelBackend.SAGE` 故意不在 `_DEFAULT_BACKEND_PRECEDENCE` 中, 也不会被 `recommend_attention_backend()` 自动选中. 依据 `research/xqt-gemm/artifacts/2026-09-15-sm89-attention-length-sweep/result.json` 的 kernel 级 sweep, Sage 风格 INT8 在 sm_89 上几乎全部测试形状都慢于 SDPA 和 Triton FA, 仅在 decode d64 kv512 略微领先. 这些是 kernel 级方向性结论, 不是端到端加速承诺.
+`KernelBackend.SAGE` 故意不在 `_DEFAULT_BACKEND_PRECEDENCE` 中, 也不会被 `recommend_attention_backend()` 自动选中. 依据 `third_party/research/xqt-gemm/artifacts/2026-09-15-sm89-attention-length-sweep/result.json` 的 kernel 级 sweep, Sage 风格 INT8 在 sm_89 上几乎全部测试形状都慢于 SDPA 和 Triton FA, 仅在 decode d64 kv512 略微领先. 这些是 kernel 级方向性结论, 不是端到端加速承诺.
 
 `xqt.kernels.ops.attention.recommend_attention_backend(...)` 是按实测 sweep 派生的长度感知路由 (纯函数, 不接入 decode 热路径), 返回 `AttentionRoutingDecision(backend, reason, bucket)`:
 

@@ -10,7 +10,7 @@ Rules learned from xqt.gemm SM89 work. CUDA event medians are a promotion gate, 
 ## torch.profiler
 
 - Wrap the exact workload (same shape, same tensors as the benchmark gate) in `torch.profiler.profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])`.
-- Summarize with `prof.key_averages().table(sort_by="cuda_time_total", row_limit=N)`. Persist both a text table and a JSON summary into `research/xqt-gemm/artifacts/` so docs can cite a re-runnable artifact.
+- Summarize with `prof.key_averages().table(sort_by="cuda_time_total", row_limit=N)`. Persist both a text table and a JSON summary into `third_party/research/xqt-gemm/artifacts/` so docs can cite a re-runnable artifact.
 - Watch for hidden device sync in adapters: `isfinite()`, `.item()`, `.cpu()`, `nonzero()` show up as `Memcpy DtoH` and serialize the stream. Distinguish kernel time from adapter/sync overhead before blaming the kernel.
 
 ## ncu (Nsight Compute)
@@ -26,5 +26,5 @@ Rules learned from xqt.gemm SM89 work. CUDA event medians are a promotion gate, 
 
 ## Evidence discipline
 
-- Profiling evidence goes to `research/xqt-gemm/artifacts/`; reference the artifact path from `TODO-P3.md` / `GUIDE.md` / `docs/md/explanation/operator-optimization-records.md`.
+- Profiling evidence goes to `third_party/research/xqt-gemm/artifacts/`; reference the artifact path from `TODO-P3.md` / `GUIDE.md` / `docs/md/explanation/operator-optimization-records.md`.
 - If profiler output contradicts handoff notes, trust the fresh artifact and record the discrepancy; do not write numbers you did not reproduce.

@@ -80,9 +80,18 @@ def _register_builtins() -> None:
         "norm_quant",
         lambda **kwargs: NormQuantTransform(**kwargs),
     )
+    from .paroquant import ParoQuantTransform
+    from .freeact import FreeActTransform
+
     register_graph_transform(
-        "activation_quant",
-        lambda **kwargs: ActivationQuantTransform(**kwargs),
+        "paroquant",
+        lambda **kwargs: ParoQuantTransform(**kwargs),
+        aliases=("paro_quant", "givens"),
+    )
+    register_graph_transform(
+        "freeact",
+        lambda **kwargs: FreeActTransform(**kwargs),
+        aliases=("free_act",),
     )
 
 

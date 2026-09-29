@@ -511,6 +511,13 @@ def _swiglu_true_int8_kernel(
     out_q_ptr,
     out_scale_ptr,
     COLS: tl.constexpr,
+    GATE_ROW_STRIDE: tl.constexpr,
+    GATE_COL_STRIDE: tl.constexpr,
+    UP_ROW_STRIDE: tl.constexpr,
+    UP_COL_STRIDE: tl.constexpr,
+    OUT_Q_ROW_STRIDE: tl.constexpr,
+    OUT_Q_COL_STRIDE: tl.constexpr,
+    OUT_SCALE_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Row-wise SwiGLU that directly stores a symmetric INT8 row and its float32 scale."""
@@ -518,15 +525,26 @@ def _swiglu_true_int8_kernel(
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < COLS
-    base = row * COLS
-    gate = tl.load(gate_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(up_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(
+        gate_ptr + row * GATE_ROW_STRIDE + offs * GATE_COL_STRIDE,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    up = tl.load(
+        up_ptr + row * UP_ROW_STRIDE + offs * UP_COL_STRIDE,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
     sigmoid = 1.0 / (1.0 + tl.exp(-gate))
     value = gate * sigmoid * up
     scale = tl.maximum(tl.max(tl.abs(value), axis=0) / 127.0, 1e-8)
     q = tl.clamp(_round_half_away(value / scale), -128.0, 127.0).to(tl.int8)
-    tl.store(out_q_ptr + base + offs, q, mask=mask)
-    tl.store(out_scale_ptr + row, scale)
+    tl.store(
+        out_q_ptr + row * OUT_Q_ROW_STRIDE + offs * OUT_Q_COL_STRIDE,
+        q,
+        mask=mask,
+    )
+    tl.store(out_scale_ptr + row * OUT_SCALE_STRIDE, scale)
 
 
 @triton.jit
@@ -1086,12 +1104,23 @@ def swiglu_true_int8_triton(
         )
     if out_scale is None:
         out_scale = torch.empty((rows,), dtype=torch.float32, device=gate.device)
+    gate_rows = gate.reshape(rows, cols)
+    up_rows = up.reshape(rows, cols)
+    out_q_rows = out_q.reshape(rows, cols)
+    out_scale_rows = out_scale.reshape(rows)
     _swiglu_true_int8_kernel[(rows,)](
-        gate.reshape(rows, cols),
-        up.reshape(rows, cols),
-        out_q.reshape(rows, cols),
-        out_scale.reshape(rows),
+        gate_rows,
+        up_rows,
+        out_q_rows,
+        out_scale_rows,
         COLS=cols,
+        GATE_ROW_STRIDE=gate_rows.stride(0),
+        GATE_COL_STRIDE=gate_rows.stride(1),
+        UP_ROW_STRIDE=up_rows.stride(0),
+        UP_COL_STRIDE=up_rows.stride(1),
+        OUT_Q_ROW_STRIDE=out_q_rows.stride(0),
+        OUT_Q_COL_STRIDE=out_q_rows.stride(1),
+        OUT_SCALE_STRIDE=out_scale_rows.stride(0),
         BLOCK=block,
         num_warps=num_warps,
     )

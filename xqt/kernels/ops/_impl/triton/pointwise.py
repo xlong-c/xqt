@@ -596,6 +596,119 @@ def fused_rope_triton(
     return out.reshape_as(x)
 
 
+@triton.jit
+def _pairwise_givens_kernel(
+    x_ptr,
+    out_ptr,
+    pairs_ptr,
+    cos_sin_ptr,
+    batch_size,
+    num_pairs,
+    dim,
+    stride_xb,
+    stride_xd,
+    stride_ob,
+    stride_od,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_p = tl.program_id(1)
+
+    offsets = pid_p * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_pairs
+
+    pair_base = offsets * 2
+    idx_i = tl.load(pairs_ptr + pair_base, mask=mask, other=0)
+    idx_j = tl.load(pairs_ptr + pair_base + 1, mask=mask, other=0)
+
+    c = tl.load(cos_sin_ptr + pair_base, mask=mask, other=1.0)
+    s = tl.load(cos_sin_ptr + pair_base + 1, mask=mask, other=0.0)
+
+    ptr_xi = x_ptr + pid_b * stride_xb + idx_i * stride_xd
+    ptr_xj = x_ptr + pid_b * stride_xb + idx_j * stride_xd
+
+    xi = tl.load(ptr_xi, mask=mask, other=0.0).to(tl.float32)
+    xj = tl.load(ptr_xj, mask=mask, other=0.0).to(tl.float32)
+
+    # Inputs are row vectors in the linear path, so this must match
+    # ``x @ G`` for the canonical Givens matrix [[c, -s], [s, c]].
+    new_xi = c * xi + s * xj
+    new_xj = -s * xi + c * xj
+
+    ptr_oi = out_ptr + pid_b * stride_ob + idx_i * stride_od
+    ptr_oj = out_ptr + pid_b * stride_ob + idx_j * stride_od
+
+    tl.store(ptr_oi, new_xi.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(ptr_oj, new_xj.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def fused_pairwise_givens_reference(
+    x: torch.Tensor,
+    pairs: torch.Tensor,
+    cos_sin: torch.Tensor,
+) -> torch.Tensor:
+    """Reference implementation for pairwise Givens rotations."""
+    flat_x = x.float().reshape(-1, x.shape[-1]).clone()
+    num_pairs = int(pairs.shape[0])
+    for p in range(num_pairs):
+        i, j = int(pairs[p, 0].item()), int(pairs[p, 1].item())
+        c, s = float(cos_sin[p, 0].item()), float(cos_sin[p, 1].item())
+        xi = flat_x[:, i].clone()
+        xj = flat_x[:, j].clone()
+        flat_x[:, i] = c * xi + s * xj
+        flat_x[:, j] = -s * xi + c * xj
+    return flat_x.to(x.dtype).reshape_as(x)
+
+
+def fused_pairwise_givens_triton(
+    x: torch.Tensor,
+    pairs: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    in_place: bool = False,
+    block_size: int = 256,
+    num_warps: int = 4,
+) -> torch.Tensor:
+    """CUDA Triton entry point for online pairwise Givens rotations."""
+    _require_triton()
+    _require_cuda_tensors(x, pairs, cos_sin)
+    dim = int(x.shape[-1])
+    num_pairs = int(pairs.shape[0])
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    if pairs.shape != (num_pairs, 2):
+        raise ValueError("pairs must have shape [num_pairs, 2]")
+    if cos_sin.shape != (num_pairs, 2):
+        raise ValueError("cos_sin must have shape [num_pairs, 2]")
+    if num_pairs == 0:
+        return x if in_place else x.clone()
+
+    x_2d = x.reshape(-1, dim).contiguous()
+    batch_size = int(x_2d.shape[0])
+    out_2d = x_2d if in_place else x_2d.clone()
+
+    pairs_contiguous = pairs.to(torch.int64).contiguous()
+    cos_sin_contiguous = cos_sin.to(torch.float32).contiguous()
+
+    grid = (batch_size, triton.cdiv(num_pairs, block_size))
+    _pairwise_givens_kernel[grid](
+        x_2d,
+        out_2d,
+        pairs_contiguous,
+        cos_sin_contiguous,
+        batch_size,
+        num_pairs,
+        dim,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        out_2d.stride(0),
+        out_2d.stride(1),
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return out_2d.reshape_as(x)
+
+
 TRITON_KERNEL_METADATA: dict[str, dict[str, Any]] = {
     "bias_gelu": {
         "kernel_name": "fused_bias_gelu",
@@ -664,4 +777,6 @@ __all__ = [
     "fused_rmsnorm_residual_triton",
     "fused_swiglu_reference",
     "fused_swiglu_triton",
+    "fused_pairwise_givens_reference",
+    "fused_pairwise_givens_triton",
 ]

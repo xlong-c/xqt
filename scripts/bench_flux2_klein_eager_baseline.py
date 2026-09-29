@@ -32,11 +32,11 @@ _SNAPSHOT = Path(
 )
 _ARTIFACT_JSON = (
     _REPO_ROOT
-    / "research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
+    / "third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
 )
 _ARTIFACT_MD = (
     _REPO_ROOT
-    / "research/xqt-gemm/2026-09-06-flux2-klein-4b-baseline-freeze.md"
+    / "third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-baseline-freeze.md"
 )
 
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")

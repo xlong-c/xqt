@@ -21,6 +21,10 @@ from xqt.compression.quant import (
     quantize_with_int8_mma,
 )
 
+from .minicpm5_paroquant import (
+    ParoQuantTransformReport,
+    apply_paroquant_minicpm5,
+)
 from .minicpm5_quarot import (
     QuaRotTransformReport,
     apply_quarot_minicpm5,

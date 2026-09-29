@@ -13,6 +13,8 @@ from torch import nn
 from xqt.core.compilation import can_mutate_runtime_cache as _can_mutate_runtime_cache
 
 from xqt.contracts import QuantizedModel
+from xqt.contracts.packing_int4 import pack_subbyte_values, unpack_subbyte_values
+from xqt.contracts.precision_format import resolve_precision_format
 from xqt.core.types import XQTContext
 
 from ..execution.component import (
@@ -47,32 +49,52 @@ class MXFPQuantizationResult(QuantizedModel):
 
 
 def _validate_mxfp_precision(precision: int) -> int:
+    if isinstance(precision, bool):
+        raise ValueError(f"mxfp precision must be 4, 6, or 8, got {precision}")
     normalized = int(precision)
+    if normalized != precision:
+        raise ValueError(f"mxfp precision must be an integer, got {precision}")
     if normalized not in {4, 6, 8}:
         raise ValueError(f"mxfp precision must be 4, 6, or 8, got {precision}")
     return normalized
 
 
+def _validate_mxfp_block_size(
+    precision: int,
+    block_size: int,
+    *,
+    require_standard_block: bool = False,
+) -> int:
+    """Validate a block size for the MXFP approximation backend.
+
+    The registry's block size is the standard MXFP artifact contract. This
+    quantizer currently stores signed integer lanes plus FP32 block scales, so
+    it is deliberately allowed to use another positive block size while it is
+    marked as a non-standard approximation in its report metadata.
+    """
+
+    format_name = f"mxfp{_validate_mxfp_precision(precision)}"
+    format_spec = resolve_precision_format(format_name)
+    required = None if format_spec.scale is None else format_spec.scale.block_size
+    normalized = int(block_size)
+    if normalized <= 0 or normalized != block_size:
+        raise ValueError(f"{format_name} block_size must be a positive integer")
+    if require_standard_block and required is not None and normalized != required:
+        raise ValueError(f"{format_name} requires block_size={required}, got {normalized}")
+    return normalized
+
+
+def _standard_mxfp_block_size(precision: int) -> int | None:
+    format_spec = resolve_precision_format(f"mxfp{_validate_mxfp_precision(precision)}")
+    return None if format_spec.scale is None else format_spec.scale.block_size
+
+
 def _pack_signed_int4(values: torch.Tensor) -> torch.Tensor:
-    encoded = torch.where(values < 0, values + 16, values).to(torch.uint8)
-    if encoded.shape[-1] % 2 != 0:
-        encoded = F.pad(encoded, (0, 1), value=0)
-    low = encoded[..., 0::2]
-    high = encoded[..., 1::2] << 4
-    return (low | high).contiguous()
+    return pack_subbyte_values(values, format_name="int4")
 
 
 def _unpack_signed_int4(packed: torch.Tensor, block_size: int) -> torch.Tensor:
-    low = packed & 0x0F
-    high = (packed >> 4) & 0x0F
-    unpacked = torch.stack((low, high), dim=-1).reshape(*packed.shape[:-1], -1)
-    unpacked = unpacked[..., : int(block_size)]
-    signed = torch.where(
-        unpacked >= 8,
-        unpacked.to(torch.int16) - 16,
-        unpacked.to(torch.int16),
-    )
-    return signed.to(torch.float32)
+    return unpack_subbyte_values(packed, block_size, format_name="int4").to(torch.float32)
 
 
 def _pack_mxfp_blocks(
@@ -82,6 +104,7 @@ def _pack_mxfp_blocks(
     block_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     normalized_precision = _validate_mxfp_precision(precision)
+    block_size = _validate_mxfp_block_size(normalized_precision, block_size)
     weight = tensor.to(torch.float32)
     if weight.ndim != 2:
         raise ValueError("mxfp weight-only quantizer expects a 2D weight tensor")
@@ -129,7 +152,13 @@ def _unpack_mxfp_blocks(
 
 
 class MXFPWeightOnlyLinear(nn.Module):
-    """Weight-only Linear backed by MXFP-packed per-row weight blocks."""
+    """Linear using a non-standard block-scaled integer approximation.
+
+    This module is intentionally not a standard MXFP artifact: it stores
+    signed integer lanes and FP32 block scales. ``block_size`` remains
+    configurable for compatibility with the experimental path, while standard
+    MXFP contracts continue to require the registry-defined block size.
+    """
 
     def __init__(
         self,
@@ -146,8 +175,13 @@ class MXFPWeightOnlyLinear(nn.Module):
         super().__init__()
         self.input_features = int(input_features)
         self.output_features = int(output_features)
-        self.block_size = int(block_size)
-        self.mx_precision = int(mx_precision)
+        self.mx_precision = _validate_mxfp_precision(mx_precision)
+        self.block_size = _validate_mxfp_block_size(self.mx_precision, block_size)
+        self.requested_precision_format = f"mxfp{self.mx_precision}"
+        self.format_contract = "approximation"
+        self.standard_mxfp_compliant = False
+        self.standard_block_size = _standard_mxfp_block_size(self.mx_precision)
+        self.block_size_matches_standard = self.block_size == self.standard_block_size
         self.padded_input_features = int(padded_input_features)
         self._dense_weight_cache: dict[tuple[str, str], torch.Tensor] = {}
         self._dense_bias_cache: dict[tuple[str, str], torch.Tensor | None] = {}
@@ -170,7 +204,7 @@ class MXFPWeightOnlyLinear(nn.Module):
         block_size: int,
     ) -> "MXFPWeightOnlyLinear":
         normalized_precision = _validate_mxfp_precision(mx_precision)
-        normalized_block_size = max(1, int(block_size))
+        normalized_block_size = _validate_mxfp_block_size(normalized_precision, block_size)
         weight = module.weight.detach().to(torch.float32)
         packed, scale, padded_input_features = _pack_mxfp_blocks(
             weight,
@@ -301,14 +335,18 @@ def quantize_with_mxfp_weight_only(
     strategy: Optional[str] = None,
     inplace: bool = True,
 ) -> MXFPQuantizationResult:
-    """Quantize Linear modules with an MXFP weight-only path."""
+    """Quantize Linear modules with the current block-scaled integer approximation."""
 
     quant_policy = (
         policy if isinstance(policy, QuantizationPolicy) else _policy_from_mapping(policy or {})
     )
     policy_mapping = dict(policy) if isinstance(policy, Mapping) else {}
-    configured_block_size = int(policy_mapping.get("block_size", 32) or 32)
-    configured_precision = _validate_mxfp_precision(int(policy_mapping.get("precision", 8) or 8))
+    configured_precision = _validate_mxfp_precision(policy_mapping.get("precision", 8) or 8)
+    configured_block_size = _validate_mxfp_block_size(
+        configured_precision,
+        policy_mapping.get("block_size", 32) or 32,
+    )
+    standard_block_size = _standard_mxfp_block_size(configured_precision)
     selected_strategy = (
         normalize_quant_strategy(
             strategy,
@@ -344,7 +382,12 @@ def quantize_with_mxfp_weight_only(
         quantized_modules=quantized_modules,
         metadata={
             "implementation": "mxfp_weight_only_linear",
-            "weight_encoding": f"mxfp{configured_precision}_packed_shared_scale",
+            "weight_encoding": f"int{configured_precision}_shared_block_scale_approximation",
+            "requested_precision_format": f"mxfp{configured_precision}",
+            "format_contract": "approximation",
+            "standard_mxfp_compliant": False,
+            "standard_block_size": standard_block_size,
+            "block_size_matches_standard": configured_block_size == standard_block_size,
             "mx_precision": configured_precision,
             "block_size": configured_block_size,
             "policy": {

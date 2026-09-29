@@ -76,6 +76,7 @@ class DSparkDraftConfig:
     sample_from_anchor: bool = True
     attention_value_scale: float | None = None
     confidence_head_with_markov: bool = True
+    causal_draft: bool = False
 
     @classmethod
     def from_file(cls, path: str | Path) -> DSparkDraftConfig:
@@ -428,8 +429,15 @@ class DSparkDraftModel(nn.Module):
         *,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        allow_causal: bool = False,
     ) -> DSparkDraftModel:
         directory = Path(path)
+        payload = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+        if (payload.get("causal_draft") or payload.get("residual_rnn_head")) and not allow_causal:
+            raise XQTBackendError(
+                "This checkpoint requires its causal/recurrent draft adapter; "
+                "pass allow_causal=True only with GraphDSparkSpecDecodeSession."
+            )
         config = DSparkDraftConfig.from_file(directory / "config.json")
         model = cls(config).to(device=device, dtype=dtype)
         state = _load_safetensors(directory / "model.safetensors", device=device)

@@ -12,18 +12,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from xqt.contracts.precision_format import (
+    PrecisionFormatSpec,
+    normalize_precision_format,
+    resolve_precision_format,
+)
 
 
-_FP8_DTYPES: dict[str, torch.dtype] = {
-    "fp8_e4m3": torch.float8_e4m3fn,
-    "fp8_e5m2": torch.float8_e5m2,
-}
-_FP8_MAX_FINITE: dict[str, float] = {
-    "fp8_e4m3": 448.0,
-    "fp8_e5m2": 57344.0,
-}
-_FP8_EXPONENT_BITS: dict[str, int] = {"fp8_e4m3": 4, "fp8_e5m2": 5}
-_FP8_MANTISSA_BITS: dict[str, int] = {"fp8_e4m3": 3, "fp8_e5m2": 2}
 _FP8_STORAGE_LAYOUT = "xqt_fp8_rowmajor_v1"
 FP8_BLOCK_K_VALUES = (32, 64, 128)
 
@@ -71,25 +66,38 @@ class FP8FormatSpec:
         }
 
 
+def _build_fp8_format_spec(
+    name: str,
+) -> FP8FormatSpec:
+    numeric = resolve_precision_format(name)
+    if (
+        numeric.max_finite is None
+        or numeric.exponent_bits is None
+        or numeric.mantissa_bits is None
+        or numeric.logical_dtype is None
+        or numeric.nan_encoding is None
+        or numeric.infinity_encoding is None
+    ):
+        raise RuntimeError(f"precision format registry has incomplete FP8 metadata for {name!r}")
+    torch_dtype = getattr(torch, numeric.logical_dtype.split(".")[-1], None)
+    if not isinstance(torch_dtype, torch.dtype):
+        raise RuntimeError(
+            f"PyTorch does not expose logical dtype {numeric.logical_dtype!r} for {name!r}"
+        )
+    return FP8FormatSpec(
+        name=name,
+        torch_dtype=torch_dtype,
+        max_finite=numeric.max_finite,
+        exponent_bits=numeric.exponent_bits,
+        mantissa_bits=numeric.mantissa_bits,
+        nan_encoding=numeric.nan_encoding,
+        infinity_encoding=numeric.infinity_encoding,
+    )
+
+
 _FORMAT_SPECS: dict[str, FP8FormatSpec] = {
-    "fp8_e4m3": FP8FormatSpec(
-        name="fp8_e4m3",
-        torch_dtype=torch.float8_e4m3fn,
-        max_finite=448.0,
-        exponent_bits=4,
-        mantissa_bits=3,
-        nan_encoding="canonical_nan",
-        infinity_encoding="not_representable",
-    ),
-    "fp8_e5m2": FP8FormatSpec(
-        name="fp8_e5m2",
-        torch_dtype=torch.float8_e5m2,
-        max_finite=57344.0,
-        exponent_bits=5,
-        mantissa_bits=2,
-        nan_encoding="ieee_nan",
-        infinity_encoding="ieee_inf",
-    ),
+    "fp8_e4m3": _build_fp8_format_spec("fp8_e4m3"),
+    "fp8_e5m2": _build_fp8_format_spec("fp8_e5m2"),
 }
 
 
@@ -97,8 +105,9 @@ def fp8_format_spec(format_name: str) -> FP8FormatSpec:
     """Return the immutable format contract for ``fp8_e4m3`` or ``fp8_e5m2``."""
 
     try:
-        return _FORMAT_SPECS[str(format_name)]
-    except KeyError as exc:
+        canonical_name = normalize_precision_format(format_name)
+        return _FORMAT_SPECS[canonical_name]
+    except (KeyError, ValueError) as exc:
         raise ValueError(
             f"unsupported FP8 format {format_name!r}; expected fp8_e4m3 or fp8_e5m2"
         ) from exc
@@ -281,7 +290,9 @@ class FP8QuantizedTensor:
     block_k: int | None = None
 
     def __post_init__(self) -> None:
-        format_spec = fp8_format_spec(self.format_name)
+        format_name = normalize_precision_format(self.format_name)
+        object.__setattr__(self, "format_name", format_name)
+        format_spec = fp8_format_spec(format_name)
         if self.storage.dtype != torch.uint8:
             raise TypeError("FP8QuantizedTensor.storage must be canonical uint8 bytes")
         if self.storage.ndim != 2:
@@ -321,6 +332,10 @@ class FP8QuantizedTensor:
         """Return the logical torch FP8 dtype represented by the bytes."""
 
         return fp8_format_spec(self.format_name).torch_dtype
+
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.format_name)
 
     @property
     def saturation_ratio(self) -> float:

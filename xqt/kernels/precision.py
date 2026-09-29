@@ -14,6 +14,7 @@ from xqt.contracts.module import (
     CompositePrecisionGemmSpec,
     coerce_composite_precision_gemm_spec,
 )
+from xqt.contracts.precision_format import normalize_precision_format
 from xqt.core.base import XQTBackendError
 
 
@@ -26,22 +27,14 @@ OperatorKind = Literal[
     "transformer_block",
 ]
 
-_PRECISION_ALIASES = {
-    "float16": "fp16",
-    "half": "fp16",
-    "bfloat16": "bf16",
-    "float32": "fp32",
-    "float": "fp32",
-    "fp4e2m1": "fp4",
-    "nv_fp4": "nvfp4",
-    "nv-fp4": "nvfp4",
-}
-_SUPPORTED_PRECISION_NAMES = {
+_SUPPORTED_PRECISION_INTENTS = {
     "fp16",
     "bf16",
     "fp32",
     "int8",
     "fp8",
+    "fp8_e4m3",
+    "fp8_e5m2",
     "int4",
     "fp4",
     "nvfp4",
@@ -80,9 +73,18 @@ _PRECISION_ROLE_ALIASES = {
 
 def _canonical_precision_name(name: str) -> str:
     normalized = str(name).strip().lower()
-    canonical = _PRECISION_ALIASES.get(normalized, normalized)
-    if canonical not in _SUPPORTED_PRECISION_NAMES:
-        choices = ", ".join(sorted(_SUPPORTED_PRECISION_NAMES))
+    if normalized == "fp8":
+        canonical = normalized
+    else:
+        try:
+            canonical = normalize_precision_format(normalized)
+        except ValueError as exc:
+            choices = ", ".join(sorted(_SUPPORTED_PRECISION_INTENTS))
+            raise XQTBackendError(
+                f"Unsupported precision name: {name}. Allowed: {choices}"
+            ) from exc
+    if canonical not in _SUPPORTED_PRECISION_INTENTS:
+        choices = ", ".join(sorted(_SUPPORTED_PRECISION_INTENTS))
         raise XQTBackendError(
             f"Unsupported precision name: {name}. Allowed: {choices}"
         )

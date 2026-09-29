@@ -324,6 +324,37 @@ def test_kv_scale_attention_from_artifacts_and_offline_phases() -> None:
     assert phase.decode.mean_ms >= 0.0
 
 
+def test_kv_cache_artifacts_reject_inconsistent_layer_spec() -> None:
+    from xqt.contracts import KvCacheQuantizationSpec
+
+    spec = KvCacheQuantizationSpec.calibrated_int8(qmax=127)
+    artifacts = {
+        "dtype": "int8",
+        "spec": spec.to_dict(),
+        "layers": {
+            "layer.0": {
+                "k_scale": 0.1,
+                "v_scale": 0.1,
+                "qmax": 127,
+                "observer": "minmax",
+                "quantization_spec": spec.to_dict(),
+            },
+            "layer.1": {
+                "k_scale": 0.1,
+                "v_scale": 0.1,
+                "qmax": 120,
+                "observer": "minmax",
+                "quantization_spec": KvCacheQuantizationSpec.calibrated_int8(
+                    qmax=120
+                ).to_dict(),
+            },
+        },
+    }
+
+    with pytest.raises(XQTConfigError, match="share one quantization spec"):
+        KvCacheMetadata.from_artifacts(artifacts)
+
+
 def test_readiness_includes_runtime_feature_metadata_scenario() -> None:
     from xqt.readiness import assess_xqt_readiness
 

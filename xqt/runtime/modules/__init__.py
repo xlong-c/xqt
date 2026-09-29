@@ -18,8 +18,12 @@ from .convrot import (
 )
 from .fp4_dynamic import FP4DynamicExecutionView, materialize_fp4_dynamic_execution_views
 from .fp8_mma_linear import Fp8MmaLinear
+from .freeact import FreeActExecutionView
+from .hyquant import HyQuantKVCache
 from .int8_mma_linear import Int8MmaLinear
 from .kv_attention import KvCacheMetadata, KvScaleAttention
+from .oscar import OscarKVCache
+from .paroquant import ParoQuantOnlineExecutionView
 from .svd_legacy import (
     LowRankBranch,
     SVDQuantFp8Linear,
@@ -52,10 +56,14 @@ __all__ = [
     "materialize_convrot_execution_views",
     "RMSNormCompositeLinear",
     "Fp8MmaLinear",
+    "FreeActExecutionView",
+    "HyQuantKVCache",
     "Int8MmaLinear",
     "KvCacheMetadata",
     "KvScaleAttention",
+    "OscarKVCache",
     "LowRankBranch",
+    "ParoQuantOnlineExecutionView",
     "SVDQuantFp8Linear",
     "SVDQuantGeluMLP",
     "SVDQuantFluxAttention",

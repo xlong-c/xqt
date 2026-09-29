@@ -568,9 +568,28 @@ void gemm_lora_qkv_rmsnorm_rope_packed(
     int64_t stride_q,
     int64_t stride_k,
     int64_t stride_v,
+    int64_t actual_m,
     int64_t row_offset,
     double lora_scale,
     double eps) {
+    TVM_FFI_ICHECK(out_q.ndim() == 4 && out_k.ndim() == 4 && out_v.ndim() == 4)
+        << "packed QKV outputs must be 4D";
+    TVM_FFI_ICHECK(
+        out_q.size(0) == out_k.size(0) && out_q.size(0) == out_v.size(0) &&
+        out_q.size(1) == out_k.size(1) && out_q.size(1) == out_v.size(1) &&
+        out_q.size(2) == out_k.size(2) && out_q.size(2) == out_v.size(2) &&
+        out_q.size(3) == out_k.size(3) && out_q.size(3) == out_v.size(3))
+        << "packed QKV output shapes must match";
+    TVM_FFI_ICHECK(out_q.size(0) == 1 && out_q.size(3) == 128)
+        << "invalid packed QKV output shape";
+    const int padded_m = static_cast<int>(act.size(0));
+    const int padded_n = static_cast<int>(weight.size(0));
+    const int padded_k = static_cast<int>(act.size(1) * 2);
+    TVM_FFI_ICHECK(actual_m > 0 && actual_m <= padded_m)
+        << "actual row count must fit the activation workspace";
+    TVM_FFI_ICHECK(row_offset >= 0 && row_offset + padded_m <= out_q.size(2))
+        << "packed QKV row offset is out of range";
+    const int packed_row_offset = static_cast<int>(row_offset) * 16;
     cudaSetDevice(out_q.device().device_id);
     const int rank = static_cast<int>(lora_up.size(1));
     check_status(
@@ -585,16 +604,16 @@ void gemm_lora_qkv_rmsnorm_rope_packed(
             norm_q.data_ptr(),
             norm_k.data_ptr(),
             rotary_emb.data_ptr(),
-            out_q.data_ptr(),
-            out_k.data_ptr(),
-            out_v.data_ptr(),
+            static_cast<void*>(static_cast<uint4*>(out_q.data_ptr()) + packed_row_offset),
+            static_cast<void*>(static_cast<uint4*>(out_k.data_ptr()) + packed_row_offset),
+            static_cast<void*>(static_cast<uint4*>(out_v.data_ptr()) + packed_row_offset),
             static_cast<int>(stride_q),
             static_cast<int>(stride_k),
             static_cast<int>(stride_v),
-            static_cast<int>(row_offset),
-            static_cast<int>(act.size(0)),
-            static_cast<int>(weight.size(0)),
-            static_cast<int>(act.size(1) * 2),
+            static_cast<int>(actual_m),
+            padded_m,
+            padded_n,
+            padded_k,
             rank,
             static_cast<float>(lora_scale),
             static_cast<float>(eps),

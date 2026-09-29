@@ -35,9 +35,14 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from xqt.core.errors import XQTBackendError
-from xqt.model.dspark_draft import DSparkDraftModel
+from xqt.model.dspark_draft import DSparkDraftModel, _rope_cache
+from xqt.kernels.ops._impl.triton.spec_decode_kernels import (
+    decode_attention_rows_forward_triton,
+    rope_write_qkv_rows_triton,
+)
 from xqt.runtime.graph_decode import CudaGraphDecodeSession
 from xqt.runtime.spec_decode import SpecDecodeSession
 
@@ -213,8 +218,226 @@ class DSparkSpecDecodeSession(SpecDecodeSession):
             on_cache_full=on_cache_full,
         )
         stats["ctx_valid_positions"] = self._ctx_valid
+        checks = getattr(self, "draft_adapter_checks", None)
+        if checks:
+            stats["draft_adapter_checks"] = list(checks)
         if self._last_confidence is not None:
             stats["last_draft_confidence"] = [
                 float(value) for value in self._last_confidence.tolist()
             ]
         return tokens, stats
+
+
+def _graph_attention_forward(
+    self: Any,
+    hidden: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    base: torch.Tensor,
+) -> torch.Tensor:
+    """Fixed-address block attention used by the causal draft graph.
+
+    The eager implementation slices ``k_cache[:, :, :base + rows]``.  That is
+    correct, but the changing slice makes the draft body unsuitable for one
+    length-agnostic CUDA Graph.  Keeping the full cache address stable and
+    expressing validity as a mask preserves the same bottom-right-aligned,
+    bidirectional block semantics while making ``base`` a graph input.
+    """
+
+    rows = hidden.shape[0]
+    q = self._norm_heads(
+        self.q_proj(hidden).view(rows, self.num_heads, self.head_dim), self.q_norm
+    ).view(1, rows, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+    k = self._norm_heads(
+        self.k_proj(hidden).view(rows, self.num_kv_heads, self.head_dim), self.k_norm
+    ).view(1, rows, self.num_kv_heads, self.head_dim).transpose(1, 2).contiguous()
+    v = self.v_proj(hidden).view(1, rows, self.num_kv_heads, self.head_dim).transpose(1, 2).contiguous()
+    if self.v_scale is not None:
+        v = v * self.v_scale
+    q_out = torch.empty_like(q)
+    rope_write_qkv_rows_triton(
+        q,
+        k,
+        v,
+        self._rope_cos,
+        self._rope_sin,
+        q_out,
+        k_cache,
+        v_cache,
+        base,
+    )
+    # Triton's row kernel uses power-of-two compile-time row tiles.  The
+    # released causal checkpoint has a seven-token block, so pad to eight and
+    # discard the neutral query row after attention.
+    padded_q = F.pad(q_out, (0, 0, 0, 8 - rows))
+    valid_lens = torch.zeros(8, dtype=torch.int32, device=hidden.device)
+    valid_lens.add_(base + rows)
+    out = decode_attention_rows_forward_triton(
+        padded_q,
+        k_cache,
+        v_cache,
+        valid_lens,
+        splits=4,
+        implementation="simt",
+    )
+    return self.o_proj(out[:, :rows].permute(1, 0, 2).reshape(rows, self.q_size))
+
+
+class GraphDSparkSpecDecodeSession(DSparkSpecDecodeSession):
+    """Causal DSpark session with a graph-captured draft body.
+
+    This adapter is for the causal checkpoints trained in XDL (their config has
+    ``causal_draft=true``).  The released official checkpoint remains on
+    :class:`DSparkSpecDecodeSession` until its eager context path is replaced by
+    the same graph contract.  Verification and rollback are inherited unchanged.
+    """
+
+    def __init__(
+        self,
+        session: CudaGraphDecodeSession,
+        drafter: DSparkDraftModel,
+        *,
+        draft_tokens: int | None = None,
+    ) -> None:
+        if not bool(getattr(drafter.config, "causal_draft", False)):
+            raise XQTBackendError(
+                "GraphDSparkSpecDecodeSession requires a causal_draft checkpoint"
+            )
+        super().__init__(session, drafter, draft_tokens=draft_tokens)
+        self._draft_graph: torch.cuda.CUDAGraph | None = None
+        self._commit_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._graph_base = torch.zeros(1, device=self._device, dtype=torch.long)
+        self._graph_anchor = torch.zeros(1, device=self._device, dtype=torch.long)
+        self._commit_pos = torch.zeros(1, device=self._device, dtype=torch.long)
+        self._commit_source = torch.zeros(
+            (self._rows, self._config.num_target_features),
+            device=self._device,
+            dtype=torch.bfloat16,
+        )
+        self.draft_adapter_checks: list[dict[str, Any]] = []
+        rope_tables = _rope_cache(self._config, self._device)
+        for layer in self._dspark.layers:
+            attention = layer.self_attn
+            if not hasattr(attention, "_eager_forward"):
+                attention._eager_forward = attention.forward
+            attention._rope_cos = rope_tables[0]
+            attention._rope_sin = rope_tables[1]
+            attention.forward = _graph_attention_forward.__get__(attention)
+
+    @torch.inference_mode()
+    def _commit_context(self, source: torch.Tensor, low: int) -> None:
+        count = int(source.shape[0])
+        if count == 0:
+            return
+        if count > self._rows:
+            super()._commit_context(source, low)
+            return
+        self._commit_pos.fill_(low)
+        self._commit_source[:count].copy_(source)
+
+        def body() -> None:
+            positions = self._commit_pos + torch.arange(count, device=self._device)
+            hidden = self._dspark.project_target_hidden(self._commit_source[:count])
+            keys, values = self._dspark.ctx_kv(hidden, positions)
+            for index, (key, value) in enumerate(zip(keys, values)):
+                self._draft_k[index].index_copy_(
+                    2,
+                    positions,
+                    key.view(1, count, self._config.num_key_value_heads, self._config.head_dim).transpose(1, 2),
+                )
+                self._draft_v[index].index_copy_(
+                    2,
+                    positions,
+                    value.view(1, count, self._config.num_key_value_heads, self._config.head_dim).transpose(1, 2),
+                )
+
+        graph = self._commit_graphs.get(count)
+        if graph is None:
+            for _ in range(3):
+                body()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                body()
+            torch.cuda.synchronize()
+            self._commit_graphs[count] = graph
+        graph.replay()
+        self._ctx_valid = max(self._ctx_valid, low + count)
+
+    @torch.inference_mode()
+    def _draft_body(self) -> None:
+        # The causal checkpoint was trained as a sequential draft: token i is
+        # embedded, written at base+i, and becomes the input anchor for token
+        # i+1.  Calling DSpark's parallel ``propose`` here looks cheaper but
+        # changes the model semantics and was the source of the early parity
+        # failures in the first adapter.
+        head = self._session._lm_head_override
+        if head is None:
+            head = self._session.model.lm_head
+        previous = self._graph_anchor
+        drafted: list[torch.Tensor] = []
+        for offset in range(self._k):
+            position = self._graph_base + offset
+            hidden = self._dspark.block_forward(
+                self._session.model.model.embed_tokens(previous),
+                position,
+                self._draft_k,
+                self._draft_v,
+                position,
+            )
+            logits = head(hidden)
+            previous = self._dspark.markov_head.step_logits(logits, previous).argmax(
+                dim=-1
+            )
+            drafted.append(previous)
+        self._graph_tokens = torch.stack(drafted, dim=1)
+
+    @torch.inference_mode()
+    def _propose_tokens(self, k: int, tokens: list[int]) -> list[int] | None:
+        if not self._primed:
+            self._prime_context(self._prompt_tokens)
+            self._primed = True
+        base = self._prompt_tokens + len(tokens) - 1
+        self._graph_base.fill_(base)
+        self._graph_anchor.fill_(tokens[-1])
+        if self._draft_graph is None:
+            # One live-prefix comparison protects the eager-to-graph semantic
+            # adapter.  Do this before capture, because graph capture cannot
+            # contain host synchronization or Python-side token conversion.
+            for layer in self._dspark.layers:
+                layer.self_attn.forward = layer.self_attn._eager_forward
+            # Run the same sequential body eagerly on the live prefix.  This is
+            # the semantic control for the graph adapter; the inherited DSpark
+            # proposal path is intentionally parallel and does not apply here.
+            self._draft_body()
+            expected = self._graph_tokens[0].tolist()
+            for layer in self._dspark.layers:
+                layer.self_attn._rope_cos = _rope_cache(self._config, self._device)[0]
+                layer.self_attn._rope_sin = _rope_cache(self._config, self._device)[1]
+                layer.self_attn.forward = _graph_attention_forward.__get__(
+                    layer.self_attn
+                )
+            for _ in range(3):
+                self._draft_body()
+            torch.cuda.synchronize()
+            self._draft_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._draft_graph):
+                self._draft_body()
+            self._draft_graph.replay()
+            torch.cuda.synchronize()
+            actual = self._graph_tokens[0].tolist()
+            check = {"base": base, "eager": expected, "graph": actual, "equal": actual == expected}
+            self.draft_adapter_checks.append(check)
+            if not check["equal"]:
+                raise XQTBackendError(
+                    "causal DSpark graph draft disagrees with eager draft: "
+                    f"{check}"
+                )
+        else:
+            self._draft_graph.replay()
+        return self._graph_tokens[0].tolist()[:k]
+
+
+__all__ = ["DSparkSpecDecodeSession", "GraphDSparkSpecDecodeSession"]

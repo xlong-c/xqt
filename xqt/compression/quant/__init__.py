@@ -18,8 +18,12 @@ from xqt.contracts.external import (
     resolve_external_quantization,
 )
 from .transforms import (
+    FreeActDynamicProjection,
+    FreeActTransform,
     GraphQuantTransform,
     OrthogonalRotationTransform,
+    ParoQuantOnlineRotation,
+    ParoQuantTransform,
     RewriteTransactionReport,
     RotationAbsorbTransform,
     SpeculativeRewriteConfig,
@@ -28,6 +32,11 @@ from .transforms import (
     apply_graph_transforms,
     build_random_orthogonal_matrix,
     speculative_graph_rewrite,
+)
+from .rco import (
+    RCOAllocationPlan,
+    RCOBudgetPlanner,
+    plan_mixed_precision_rco,
 )
 from .capability import (
     QuantBackendCapability,
@@ -114,6 +123,11 @@ from .quantizers.convrot_4bit import (
     build_regular_hadamard_matrix,
     quantize_with_convrot_4bit,
 )
+from .quantizers.gsq import (
+    GSQQuantizationResult,
+    GSQWeightOnlyLinear,
+    quantize_with_gsq,
+)
 from .quantizers.convrot_int8 import (
     ConvRotInt8Linear,
     ConvRotNormInt8Linear,
@@ -143,6 +157,11 @@ from .quantizers.mxfp_weight_only import (
     MXFPQuantizationResult,
     MXFPWeightOnlyLinear,
     quantize_with_mxfp_weight_only,
+)
+from .quantizers.mxfp_standard import (
+    MXFPStandardQuantizationResult,
+    MXFPStandardWeightOnlyLinear,
+    quantize_with_mxfp_standard,
 )
 from .quantizers.fp4_dynamic import (
     FP4DynamicLinear,
@@ -212,7 +231,17 @@ __all__ = [
     "quant_method_specs",
     "quant_storage_specs",
     "ExternalQuantInfo",
+    "FreeActDynamicProjection",
+    "FreeActTransform",
     "GraphQuantTransform",
+    "GSQQuantizationResult",
+    "GSQWeightOnlyLinear",
+    "ParoQuantOnlineRotation",
+    "ParoQuantTransform",
+    "plan_mixed_precision_rco",
+    "quantize_with_gsq",
+    "RCOAllocationPlan",
+    "RCOBudgetPlanner",
     "RotationAbsorbTransform",
     "TransformPlan",
     "TransformReport",
@@ -245,6 +274,7 @@ __all__ = [
     "LayerSensitivityRecord",
     "MoEExpertQuantizationResult",
     "MXFPQuantizationResult",
+    "MXFPStandardQuantizationResult",
     "DEFAULT_MOE_EXPERT_NAME_PATTERNS",
     "DEFAULT_MOE_ROUTER_NAME_PATTERNS",
     "NVFP4LinearBridge",
@@ -264,6 +294,7 @@ __all__ = [
     "QuantizationReport",
     "FP4WeightOnlyLinear",
     "MXFPWeightOnlyLinear",
+    "MXFPStandardWeightOnlyLinear",
     "SVDQuantResult",
     "TorchAOQuantizationResult",
     "W4StorageInt8MmaLinear",
@@ -329,6 +360,7 @@ __all__ = [
     "quantize_with_mxfp4_dynamic",
     "quantize_onnx_qdq_static",
     "quantize_with_mxfp_weight_only",
+    "quantize_with_mxfp_standard",
     "quantize_with_nvfp4_dynamic",
     "quantize_with_fp4_weight_only",
     "quantize_with_gptq_fp4",

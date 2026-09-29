@@ -53,9 +53,9 @@ from xqt.runtime.deploy_loader import StandaloneDeployLoader
 
 _SECOND_PROFILE_ID = "diffusers.flux2-klein-nvfp4"
 _FIRST_PROFILE_ID = "diffusers.flux2-klein"
-_DEPLOY_DIR = _REPO_ROOT / "research/xqt-gemm/artifacts/deploy_flux2_klein_nvfp4"
-_REPORT_JSON = _REPO_ROOT / "research/xqt-gemm/artifacts/2026-09-06-second-model-family-reuse-report.json"
-_REPORT_MD = _REPO_ROOT / "research/xqt-gemm/2026-09-06-second-model-family-reuse-report.md"
+_DEPLOY_DIR = _REPO_ROOT / "third_party/research/xqt-gemm/artifacts/deploy_flux2_klein_nvfp4"
+_REPORT_JSON = _REPO_ROOT / "third_party/research/xqt-gemm/artifacts/2026-09-06-second-model-family-reuse-report.json"
+_REPORT_MD = _REPO_ROOT / "third_party/research/xqt-gemm/2026-09-06-second-model-family-reuse-report.md"
 
 _DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 _DTYPE = torch.float16

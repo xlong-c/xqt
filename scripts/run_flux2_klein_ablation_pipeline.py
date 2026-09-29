@@ -47,15 +47,15 @@ _SNAPSHOT_NVFP4 = Path(
 )
 _FREEZE_JSON = (
     _REPO_ROOT
-    / "research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
+    / "third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
 )
 _REPORT_JSON = (
     _REPO_ROOT
-    / "research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-ablation-report.json"
+    / "third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-ablation-report.json"
 )
 _REPORT_MD = (
     _REPO_ROOT
-    / "research/xqt-gemm/2026-09-06-flux2-klein-4b-ablation-study.md"
+    / "third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-ablation-study.md"
 )
 
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")

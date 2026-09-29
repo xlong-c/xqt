@@ -18,9 +18,9 @@ extern "C" int xqt_awq_w4a16_sm89_decode_bias(
     const void*, const void*, const void*, const void*, const void*, void*, int,
     int, int, int, cudaStream_t);
 extern "C" int xqt_awq_w4a8_sm89_decode(
-    const void*, const void*, const void*, const float*, float, void*, int, int, int, cudaStream_t);
+    const void*, const void*, const void*, const float*, float, void*, int, int, int, int, int, cudaStream_t);
 extern "C" int xqt_awq_w4a8_sm89_decode_bias(
-    const void*, const void*, const void*, const float*, float, const void*, void*, int, int, int, cudaStream_t);
+    const void*, const void*, const void*, const float*, float, const void*, void*, int, int, int, int, int, cudaStream_t);
 extern "C" const char* xqt_awq_w4a16_sm89_version();
 
 namespace {
@@ -239,6 +239,15 @@ void decode_w4a8_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = inputs.size(1);
+    const int64_t m = inputs.size(0);
+    TORCH_CHECK(m >= 1 && m <= 8, "AWQ W4A8 requires 1 <= M <= 8");
+    TORCH_CHECK(n > 0 && n % 8 == 0, "AWQ W4A8 requires N % 8 == 0");
+    TORCH_CHECK(k > 0 && k % 64 == 0, "AWQ W4A8 requires K % 64 == 0");
+    TORCH_CHECK(qweight.size(1) == k / 2, "qweight K storage mismatch");
+    TORCH_CHECK(scales.scalar_type() == output.scalar_type(), "scales dtype mismatch");
+    TORCH_CHECK(scales.sizes() == torch::IntArrayRef({k / 64, n}), "scales shape mismatch");
+    TORCH_CHECK(output.sizes() == torch::IntArrayRef({m, n}), "output shape mismatch");
+    TORCH_CHECK(scale_a.numel() == 1 || scale_a.numel() == m, "scale_a must contain one or M values");
     c10::cuda::CUDAGuard guard(inputs.device());
     check_status(
         xqt_awq_w4a8_sm89_decode(
@@ -248,8 +257,10 @@ void decode_w4a8_out(
             static_cast<const float*>(scale_a.data_ptr()),
             1.0f,
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            (scale_a.numel() == 1 ? 0 : 1),
             output.scalar_type() == torch::kFloat16 ? 0 : 1,
             current_stream(inputs)),
         "AWQ W4A8 decode");
@@ -280,6 +291,14 @@ void decode_w4a8_scalar_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = inputs.size(1);
+    const int64_t m = inputs.size(0);
+    TORCH_CHECK(m >= 1 && m <= 8, "AWQ W4A8 requires 1 <= M <= 8");
+    TORCH_CHECK(n > 0 && n % 8 == 0, "AWQ W4A8 requires N % 8 == 0");
+    TORCH_CHECK(k > 0 && k % 64 == 0, "AWQ W4A8 requires K % 64 == 0");
+    TORCH_CHECK(qweight.size(1) == k / 2, "qweight K storage mismatch");
+    TORCH_CHECK(scales.scalar_type() == output.scalar_type(), "scales dtype mismatch");
+    TORCH_CHECK(scales.sizes() == torch::IntArrayRef({k / 64, n}), "scales shape mismatch");
+    TORCH_CHECK(output.sizes() == torch::IntArrayRef({m, n}), "output shape mismatch");
     c10::cuda::CUDAGuard guard(inputs.device());
     check_status(
         xqt_awq_w4a8_sm89_decode(
@@ -289,8 +308,10 @@ void decode_w4a8_scalar_out(
             nullptr,
             static_cast<float>(scale_a),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            0,
             output.scalar_type() == torch::kFloat16 ? 0 : 1,
             current_stream(inputs)),
         "AWQ W4A8 decode");
@@ -327,6 +348,17 @@ void decode_w4a8_bias_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = inputs.size(1);
+    const int64_t m = inputs.size(0);
+    TORCH_CHECK(m >= 1 && m <= 8, "AWQ W4A8 requires 1 <= M <= 8");
+    TORCH_CHECK(n > 0 && n % 8 == 0, "AWQ W4A8 requires N % 8 == 0");
+    TORCH_CHECK(k > 0 && k % 64 == 0, "AWQ W4A8 requires K % 64 == 0");
+    TORCH_CHECK(qweight.size(1) == k / 2, "qweight K storage mismatch");
+    TORCH_CHECK(scales.scalar_type() == output.scalar_type(), "scales dtype mismatch");
+    TORCH_CHECK(scales.sizes() == torch::IntArrayRef({k / 64, n}), "scales shape mismatch");
+    TORCH_CHECK(output.sizes() == torch::IntArrayRef({m, n}), "output shape mismatch");
+    TORCH_CHECK(scale_a.numel() == 1 || scale_a.numel() == m, "scale_a must contain one or M values");
+    TORCH_CHECK(residual.numel() == m * n, "residual must contain M*N values");
+    TORCH_CHECK(residual.scalar_type() == output.scalar_type(), "residual dtype mismatch");
     c10::cuda::CUDAGuard guard(inputs.device());
     check_status(
         xqt_awq_w4a8_sm89_decode_bias(
@@ -337,8 +369,10 @@ void decode_w4a8_bias_out(
             1.0f,
             residual.data_ptr(),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            (scale_a.numel() == 1 ? 0 : 1),
             output.scalar_type() == torch::kFloat16 ? 0 : 1,
             current_stream(inputs)),
         "AWQ W4A8 decode bias");
@@ -372,6 +406,16 @@ void decode_w4a8_scalar_bias_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = inputs.size(1);
+    const int64_t m = inputs.size(0);
+    TORCH_CHECK(m >= 1 && m <= 8, "AWQ W4A8 requires 1 <= M <= 8");
+    TORCH_CHECK(n > 0 && n % 8 == 0, "AWQ W4A8 requires N % 8 == 0");
+    TORCH_CHECK(k > 0 && k % 64 == 0, "AWQ W4A8 requires K % 64 == 0");
+    TORCH_CHECK(qweight.size(1) == k / 2, "qweight K storage mismatch");
+    TORCH_CHECK(scales.scalar_type() == output.scalar_type(), "scales dtype mismatch");
+    TORCH_CHECK(scales.sizes() == torch::IntArrayRef({k / 64, n}), "scales shape mismatch");
+    TORCH_CHECK(output.sizes() == torch::IntArrayRef({m, n}), "output shape mismatch");
+    TORCH_CHECK(residual.numel() == m * n, "residual must contain M*N values");
+    TORCH_CHECK(residual.scalar_type() == output.scalar_type(), "residual dtype mismatch");
     c10::cuda::CUDAGuard guard(inputs.device());
     check_status(
         xqt_awq_w4a8_sm89_decode_bias(
@@ -382,8 +426,10 @@ void decode_w4a8_scalar_bias_out(
             static_cast<float>(scale_a),
             residual.data_ptr(),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            0,
             output.scalar_type() == torch::kFloat16 ? 0 : 1,
             current_stream(inputs)),
         "AWQ W4A8 decode bias");

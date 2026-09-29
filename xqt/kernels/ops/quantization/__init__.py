@@ -90,6 +90,20 @@ from xqt.kernels.ops.quantization.svdq_w4a4 import (
     svdq_w4a4_linear_smalln_norm,
     w4a4_linear,
 )
+from xqt.kernels.ops.quantization.oscar import (
+    hadamard_matrix,
+    oscar_dequantize_int8,
+    oscar_quantize_int4_packed,
+    oscar_quantize_int8,
+    oscar_rotate,
+    oscar_unpack_int4,
+    oscar_unrotate,
+)
+from xqt.kernels.ops.quantization.hyquant import (
+    HyQuantKVCacheState,
+    identify_vertical_line_tokens,
+    partition_kv_hyquant,
+)
 
 
 _CUDA = frozenset({CapabilityRequirement.CUDA})
@@ -254,6 +268,17 @@ __all__ = [
     "svdq_w4a4_linear_smalln",
     "svdq_w4a4_linear_smalln_norm",
     "w4a4_linear",
+    # OScaR & HyQuant
+    "hadamard_matrix",
+    "oscar_rotate",
+    "oscar_unrotate",
+    "oscar_quantize_int4_packed",
+    "oscar_unpack_int4",
+    "oscar_quantize_int8",
+    "oscar_dequantize_int8",
+    "identify_vertical_line_tokens",
+    "partition_kv_hyquant",
+    "HyQuantKVCacheState",
 ]
 
 

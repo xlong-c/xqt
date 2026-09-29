@@ -15,9 +15,9 @@ extern "C" int xqt_awq_w4a16_sm89_decode(
 extern "C" int xqt_awq_w4a16_sm89_decode_bias(
     const void*, const void*, const void*, const void*, const void*, void*, int, int, int, int, cudaStream_t);
 extern "C" int xqt_awq_w4a8_sm89_decode(
-    const void*, const void*, const void*, const float*, float, void*, int, int, int, cudaStream_t);
+    const void*, const void*, const void*, const float*, float, void*, int, int, int, int, int, cudaStream_t);
 extern "C" int xqt_awq_w4a8_sm89_decode_bias(
-    const void*, const void*, const void*, const float*, float, const void*, void*, int, int, int, cudaStream_t);
+    const void*, const void*, const void*, const float*, float, const void*, void*, int, int, int, int, int, cudaStream_t);
 extern "C" const char* xqt_awq_w4a16_sm89_version();
 
 namespace {
@@ -225,6 +225,17 @@ void decode_w4a8_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = input.size(1);
+    const int64_t m = input.size(0);
+    TVM_FFI_ICHECK(m >= 1 && m <= 8) << "AWQ W4A8 requires 1 <= M <= 8";
+    TVM_FFI_ICHECK(n > 0 && n % 8 == 0) << "AWQ W4A8 requires N % 8 == 0";
+    TVM_FFI_ICHECK(k > 0 && k % 64 == 0) << "AWQ W4A8 requires K % 64 == 0";
+    TVM_FFI_ICHECK(qweight.size(1) == k / 2) << "qweight K storage mismatch";
+    TVM_FFI_ICHECK(scales.ndim() == 2 && scales.size(0) == k / 64 && scales.size(1) == n)
+        << "scales shape mismatch";
+    TVM_FFI_ICHECK(output.ndim() == 2 && output.size(0) == m && output.size(1) == n)
+        << "output shape mismatch";
+    TVM_FFI_ICHECK(scale_a.numel() == 1 || scale_a.numel() == m)
+        << "scale_a must contain one or M values";
     cudaSetDevice(input.device().device_id);
     check_status(
         xqt_awq_w4a8_sm89_decode(
@@ -234,8 +245,10 @@ void decode_w4a8_out(
             static_cast<const float*>(scale_a.data_ptr()),
             1.0f,
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            scale_a.numel() == 1 ? 0 : 1,
             scalar_kind(output),
             get_current_stream(input)),
         "AWQ W4A8 decode");
@@ -267,6 +280,15 @@ void decode_w4a8_scalar_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = input.size(1);
+    const int64_t m = input.size(0);
+    TVM_FFI_ICHECK(m >= 1 && m <= 8) << "AWQ W4A8 requires 1 <= M <= 8";
+    TVM_FFI_ICHECK(n > 0 && n % 8 == 0) << "AWQ W4A8 requires N % 8 == 0";
+    TVM_FFI_ICHECK(k > 0 && k % 64 == 0) << "AWQ W4A8 requires K % 64 == 0";
+    TVM_FFI_ICHECK(qweight.size(1) == k / 2) << "qweight K storage mismatch";
+    TVM_FFI_ICHECK(scales.ndim() == 2 && scales.size(0) == k / 64 && scales.size(1) == n)
+        << "scales shape mismatch";
+    TVM_FFI_ICHECK(output.ndim() == 2 && output.size(0) == m && output.size(1) == n)
+        << "output shape mismatch";
     cudaSetDevice(input.device().device_id);
     check_status(
         xqt_awq_w4a8_sm89_decode(
@@ -276,8 +298,10 @@ void decode_w4a8_scalar_out(
             nullptr,
             static_cast<float>(scale_a),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            0,
             scalar_kind(output),
             get_current_stream(input)),
         "AWQ W4A8 decode");
@@ -316,6 +340,18 @@ void decode_w4a8_bias_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = input.size(1);
+    const int64_t m = input.size(0);
+    TVM_FFI_ICHECK(m >= 1 && m <= 8) << "AWQ W4A8 requires 1 <= M <= 8";
+    TVM_FFI_ICHECK(n > 0 && n % 8 == 0) << "AWQ W4A8 requires N % 8 == 0";
+    TVM_FFI_ICHECK(k > 0 && k % 64 == 0) << "AWQ W4A8 requires K % 64 == 0";
+    TVM_FFI_ICHECK(qweight.size(1) == k / 2) << "qweight K storage mismatch";
+    TVM_FFI_ICHECK(scales.ndim() == 2 && scales.size(0) == k / 64 && scales.size(1) == n)
+        << "scales shape mismatch";
+    TVM_FFI_ICHECK(output.ndim() == 2 && output.size(0) == m && output.size(1) == n)
+        << "output shape mismatch";
+    TVM_FFI_ICHECK(scale_a.numel() == 1 || scale_a.numel() == m)
+        << "scale_a must contain one or M values";
+    TVM_FFI_ICHECK(residual.numel() == m * n) << "residual must contain M*N values";
     cudaSetDevice(input.device().device_id);
     check_status(
         xqt_awq_w4a8_sm89_decode_bias(
@@ -326,8 +362,10 @@ void decode_w4a8_bias_out(
             1.0f,
             residual.data_ptr(),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            scale_a.numel() == 1 ? 0 : 1,
             scalar_kind(output),
             get_current_stream(input)),
         "AWQ W4A8 decode bias");
@@ -363,6 +401,16 @@ void decode_w4a8_scalar_bias_out(
 
     const int64_t n = qweight.size(0) * 4;
     const int64_t k = input.size(1);
+    const int64_t m = input.size(0);
+    TVM_FFI_ICHECK(m >= 1 && m <= 8) << "AWQ W4A8 requires 1 <= M <= 8";
+    TVM_FFI_ICHECK(n > 0 && n % 8 == 0) << "AWQ W4A8 requires N % 8 == 0";
+    TVM_FFI_ICHECK(k > 0 && k % 64 == 0) << "AWQ W4A8 requires K % 64 == 0";
+    TVM_FFI_ICHECK(qweight.size(1) == k / 2) << "qweight K storage mismatch";
+    TVM_FFI_ICHECK(scales.ndim() == 2 && scales.size(0) == k / 64 && scales.size(1) == n)
+        << "scales shape mismatch";
+    TVM_FFI_ICHECK(output.ndim() == 2 && output.size(0) == m && output.size(1) == n)
+        << "output shape mismatch";
+    TVM_FFI_ICHECK(residual.numel() == m * n) << "residual must contain M*N values";
     cudaSetDevice(input.device().device_id);
     check_status(
         xqt_awq_w4a8_sm89_decode_bias(
@@ -373,8 +421,10 @@ void decode_w4a8_scalar_bias_out(
             static_cast<float>(scale_a),
             residual.data_ptr(),
             output.data_ptr(),
+            static_cast<int>(m),
             static_cast<int>(n),
             static_cast<int>(k),
+            0,
             scalar_kind(output),
             get_current_stream(input)),
         "AWQ W4A8 decode bias");

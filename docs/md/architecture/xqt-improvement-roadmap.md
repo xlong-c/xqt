@@ -231,7 +231,7 @@ G0 基线可复核
 | 量化 / 校准 | `xqt/compression/quant/`, `xqt/contracts/` | request -> module result -> storage/compute contract 的映射 |
 | engine / runtime | `xqt/kernels/`, `xqt/runtime/` | 静态能力,执行探测,materialize,fallback 与 observed evidence |
 | 产物 / 导出 | `xqt/contracts/quant_pair.py`, `xqt/export/`, `xqt/runtime/package.py` | path ownership,发布协议,schema 和新进程加载条件 |
-| 验收 / 证据 | `tests/`, `research/` artifacts | scope,raw samples,环境,阈值和结论状态 |
+| 验收 / 证据 | `tests/`, `third_party/research/` artifacts | scope,raw samples,环境,阈值和结论状态 |
 
 一个改动触及多个责任面时, 先写出 data flow,状态所有权和失败边界. 单纯把逻辑移动到另一目录不能算完成.
 
@@ -247,7 +247,7 @@ G0 基线可复核
 
 ## 3.4 变更包与状态治理
 
-路线图的最小推进单位是一个 `XQT-NNN` 变更包, 而不是一次笼统的"优化 XQT"提交. 每个变更包在开始前必须写明: 任务 ID, 源码基线 commit, worktree 是否有无关改动, 责任面, 不变量, 允许的外部副作用, 计划测试层级和预期证据路径. 这份记录可以放在任务完成记录的草稿或对应 `research/` 实验说明中, 但不得替代 goals 的任务状态.
+路线图的最小推进单位是一个 `XQT-NNN` 变更包, 而不是一次笼统的"优化 XQT"提交. 每个变更包在开始前必须写明: 任务 ID, 源码基线 commit, worktree 是否有无关改动, 责任面, 不变量, 允许的外部副作用, 计划测试层级和预期证据路径. 这份记录可以放在任务完成记录的草稿或对应 `third_party/research/` 实验说明中, 但不得替代 goals 的任务状态.
 
 | 状态转换 | 允许条件 | 必须留下的记录 | 禁止行为 |
 | --- | --- | --- | --- |
@@ -308,7 +308,7 @@ XQT-014 通过时必须生成一个版本化的 "target freeze" 记录. 它至�
 
 下列任意变化都必须新建 freeze version 并重新测量受影响的 baseline, 不得沿用旧门槛: checkpoint revision 或权重, adapter/结构契约, 输入 profile 或 seed 集, runtime/driver/PyTorch 版本, 编译/Graph 模式, 计时方法, 误差定义或质量评测版本. 只改变报告排版或新增不参与判定的诊断字段可复用原 freeze, 但必须在报告中明确说明.
 
-冻结记录应作为只追加的机器可读文件保存于对应 `research/` 或 artifact 目录, 文本报告只引用其 `freeze_id` 与 SHA256. 以下结构是 XQT-014 的设计目标, 用于约束字段完整性, 并不表示当前仓库已经提供同名 loader 或 schema:
+冻结记录应作为只追加的机器可读文件保存于对应 `third_party/research/` 或 artifact 目录, 文本报告只引用其 `freeze_id` 与 SHA256. 以下结构是 XQT-014 的设计目标, 用于约束字段完整性, 并不表示当前仓库已经提供同名 loader 或 schema:
 
 ```text
 freeze_id: flux2-klein-4b/<revision>/<profile-set>/<sequence>

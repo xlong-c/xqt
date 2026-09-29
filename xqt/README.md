@@ -11,7 +11,7 @@
 - 兼容事实源: [../docs/md/XQT.md](../docs/md/XQT.md)
 - 兼容摘要入口: [../docs/md/XQT_SUMMARY.md](../docs/md/XQT_SUMMARY.md)
 - 包内工程契约: [FRAMEWORK.md](FRAMEWORK.md)
-- P5 待办: [TODO-P5.md](../research/xqt-gemm/TODO-P5.md) (persistent grouped scheduler, multi-stream prepack, CUDA Graph)
+- P5 待办: [TODO-P5.md](../third_party/research/xqt-gemm/TODO-P5.md) (persistent grouped scheduler, multi-stream prepack, CUDA Graph)
 
 ## 当前可用入口
 - `xqt.kernels.ops.gemm`: GEMM 合约, registry, dispatch (P3/P4 完成, P5 in progress)

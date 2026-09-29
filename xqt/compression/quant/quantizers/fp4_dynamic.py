@@ -12,6 +12,7 @@ from torch import nn
 from xqt.core.compilation import can_mutate_runtime_cache as _can_mutate_runtime_cache
 
 from xqt.contracts import ComputeConfig, QuantizedModel
+from xqt.contracts.precision_format import resolve_precision_format
 from xqt.core.errors import XQTBackendError
 from xqt.core.types import XQTContext
 from xqt.kernels.ops.quantization import (
@@ -45,7 +46,19 @@ from .base import (
 
 _VALID_ENGINES = frozenset({"auto", "tilelang", "triton", "torch"})
 _VALID_FORMATS = frozenset({"nvfp4", "mxfp4"})
-_NVFP4_GLOBAL_SCALE_RANGE = 6.0 * 448.0
+_NVFP4_FORMAT = resolve_precision_format("nvfp4")
+_NVFP4_SCALE_FORMAT = (
+    None
+    if _NVFP4_FORMAT.scale is None
+    else resolve_precision_format(_NVFP4_FORMAT.scale.dtype)
+)
+if _NVFP4_FORMAT.max_finite is None or _NVFP4_SCALE_FORMAT is None:
+    raise RuntimeError("NVFP4 format registry is missing its value or scale range")
+if _NVFP4_SCALE_FORMAT.max_finite is None:
+    raise RuntimeError("NVFP4 scale format registry is missing max_finite")
+_NVFP4_GLOBAL_SCALE_RANGE = (
+    _NVFP4_FORMAT.max_finite * _NVFP4_SCALE_FORMAT.max_finite
+)
 
 
 
@@ -766,7 +779,7 @@ def quantize_with_dynamic_fp4(
         "weight_encoding": (
             "packed_nvfp4_e2m1_plus_fp8_scale"
             if format_name == "nvfp4"
-            else "packed_mxfp4_int4_plus_block_scale"
+            else "packed_signed_int4_linear_plus_fp32_block_scale_approximation"
         ),
         "precision_description": {
             "quantization_time": {
@@ -803,6 +816,8 @@ def quantize_with_dynamic_fp4(
             "fp4_format": format_name,
         },
     }
+    if format_name == "mxfp4":
+        meta["standard_mxfp_weight_compliant"] = False
     return FP4DynamicQuantizationResult(
         model=target_model,
         strategy=selected_strategy,

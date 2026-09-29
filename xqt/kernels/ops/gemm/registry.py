@@ -367,7 +367,10 @@ def _precision_capability(weight_dtypes: tuple[str, ...]) -> GemmCapability:
 
 def _precision_registrations() -> list[GemmKernelRegistration]:
     dense = ("fp16", "bf16")
-    triton_quant = ("int8", "int4", "fp8", "mxfp8", "mxfp6", "mxfp4")
+    triton_quant = (
+        "int8", "int4", "fp8", "fp8_e4m3", "mxfp8", "mxfp6", "mxfp4"
+    )
+    reference_quant = (*triton_quant,)
     packed = ("fp4", "nvfp4")
     return [
         GemmKernelRegistration(
@@ -405,12 +408,12 @@ def _precision_registrations() -> list[GemmKernelRegistration]:
             name="precision_torch_dense_cpu",
             backend="torch",
             maturity="executable",
-            capability=_precision_capability(("fp32", *dense, *triton_quant)),
+            capability=_precision_capability(("fp32", *dense, *reference_quant)),
             kernel_family="operator_precision_reference",
             priority=100,
             implementation="torch_reference",
             scope="precision",
-            precision_mmas=("fp32", *dense, *triton_quant),
+            precision_mmas=("fp32", *dense, *reference_quant),
             precision_score=_cpu_score(100),
             selection_reason="non-CUDA device uses the registered torch reference",
             dispatchable_by_precision=True,
@@ -420,9 +423,7 @@ def _precision_registrations() -> list[GemmKernelRegistration]:
             name="precision_triton_quantized",
             backend="triton",
             maturity="executable",
-            capability=_precision_capability(
-                ("int8", "int4", "fp8_e4m3", "mxfp8", "mxfp6", "mxfp4")
-            ),
+            capability=_precision_capability(tuple(triton_quant)),
             kernel_family="operator_precision_quantized",
             priority=100,
             implementation="operator_opt_registered",
@@ -491,7 +492,7 @@ def _precision_registrations() -> list[GemmKernelRegistration]:
             implementation="operator_opt_registered",
             scope="precision",
             precision_mmas=("mxfp4",),
-            precision_score=lambda problem, fused_ops, goal: None,
+            precision_score=lambda problem, fused_ops, goal: 70,
             selection_reason="explicit TileLang MXFP4 packed dequant GEMM",
             dispatchable_by_precision=True,
             executor=_precision_executor("tilelang"),
@@ -1176,10 +1177,27 @@ def default_registry() -> GemmKernelRegistry:
             capability=_reference_capability(
                 weight_dtypes=("mxfp4",),
                 activation_dtypes=("fp16", "bf16", "fp32"),
-                scale_modes=("w:groupwise/a:per_tensor",),
+                scale_modes=(
+                    "w:groupwise/a:per_tensor",
+                    "w:blockwise/a:per_tensor",
+                ),
             ),
             kernel_family="mxfp4_reference",
             layout="xqt_fp4_nk_v1",
+            priority=8,
+            implementation="reference",
+        ),
+        GemmKernelRegistration(
+            name="mxfp8_reference",
+            backend="torch",
+            maturity="reference_guarded",
+            capability=_reference_capability(
+                weight_dtypes=("mxfp8",),
+                activation_dtypes=("fp16", "bf16", "fp32"),
+                scale_modes=("w:groupwise/a:per_tensor", "w:blockwise/a:per_tensor"),
+            ),
+            kernel_family="mxfp8_reference",
+            layout="xqt_mxfp8_nk_v1",
             priority=8,
             implementation="reference",
         ),

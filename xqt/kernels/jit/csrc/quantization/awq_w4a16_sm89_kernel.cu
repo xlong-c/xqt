@@ -290,8 +290,8 @@ __global__ void awq_decode_kernel(
         scaled_zeros + block_output_offset + thread_output_offset +
         group_offset * output_channels;
     const T* input_ptr = inputs + input_k_offset;
-    int const input_forward =
-        kBlockSize * elements_per_thread / kOutputInterleave;
+      int const input_forward =
+          kBlockSize * elements_per_thread / kOutputInterleave;
     int const scale_forward = input_forward / kGroupSize * output_channels;
 
     for (
@@ -602,8 +602,14 @@ __global__ void w4a8_dp4a_gemv_kernel(
     const T* __restrict__ residual,
     T* __restrict__ outputs,
     int K,
-    int N)
+    int N,
+    int scale_a_stride)
 {
+    const int row = blockIdx.y;
+    inputs += row * K;
+    outputs += row * N;
+    if constexpr (HasResidual) residual += row * N;
+    if (scale_a_ptr != nullptr) scale_a_ptr += row * scale_a_stride;
     int const block_output_offset = blockIdx.x * (kOutputsPerBlock * kOutputInterleave);
     int const thread_output_offset = (threadIdx.x / 2) % kOutputInterleave;
     
@@ -616,17 +622,15 @@ __global__ void w4a8_dp4a_gemv_kernel(
     const uint32_t* block_weight = weight + block_output_offset * K / 8;
     const T* scale_ptr = scales + block_output_offset + thread_output_offset + group_offset * N;
     const int8_t* input_ptr = inputs + input_k_offset;
-    
-    int const input_forward = kBlockSize * elements_per_thread / kOutputInterleave;
-    int const scale_forward = (input_forward / kGroupSize) * N;
-    
     float partial[kOutputsPerBlock]{0.0f, 0.0f};
+    const int input_forward = kBlockSize * elements_per_thread / kOutputInterleave;
+    const int scale_forward = (input_forward / kGroupSize) * N;
     
     alignas(16) uint32_t local_w[4];
     alignas(16) int8_t local_in[32];
     
     for (int k_idx = threadIdx.x * elements_per_thread;
-         k_idx < K * kOutputInterleave;
+         k_idx + elements_per_thread <= K * kOutputInterleave;
          k_idx += kBlockSize * elements_per_thread)
     {
         *reinterpret_cast<int4*>(local_in) = *reinterpret_cast<const int4*>(input_ptr);
@@ -682,7 +686,6 @@ __global__ void w4a8_dp4a_gemv_kernel(
             acc -= 8 * sum_a;
             partial[out_idx] += static_cast<float>(acc) * scale_w;
         }
-        
         input_ptr += input_forward;
         scale_ptr += scale_forward;
     }
@@ -720,6 +723,191 @@ __global__ void w4a8_dp4a_gemv_kernel(
             result = add_in_output_dtype(result, residual[block_output_offset + idx]);
         }
         outputs[block_output_offset + idx] = result;
+    }
+}
+
+template <typename T, bool HasResidual, int RowsPerCTA>
+__global__ void w4a8_dp4a_gemv_rows_kernel(
+    const int8_t* __restrict__ inputs,
+    const uint32_t* __restrict__ weight,
+    const T* __restrict__ scales,
+    const float* __restrict__ scale_a_ptr,
+    const float scale_a_val,
+    const T* __restrict__ residual,
+    T* __restrict__ outputs,
+    int M,
+    int K,
+    int N,
+    int scale_a_stride)
+{
+    const int row_start = blockIdx.y * RowsPerCTA;
+    const int block_output_offset = blockIdx.x * (kOutputsPerBlock * kOutputInterleave);
+    const int thread_output_offset = (threadIdx.x / 2) % kOutputInterleave;
+
+    constexpr int elements_per_thread = 32;
+    constexpr int threads_per_k_tile = 2;
+    const int input_k_offset =
+        (threadIdx.x / (threads_per_k_tile * kOutputInterleave)) * kGroupSize +
+        (threadIdx.x % threads_per_k_tile) * elements_per_thread;
+    const int group_offset = input_k_offset / kGroupSize;
+
+    const uint32_t* block_weight = weight + block_output_offset * K / 8;
+    const T* scale_ptr =
+        scales + block_output_offset + thread_output_offset + group_offset * N;
+    const int input_forward = kBlockSize * elements_per_thread / kOutputInterleave;
+    const int scale_forward = (input_forward / kGroupSize) * N;
+
+    const int8_t* input_ptrs[RowsPerCTA];
+    #pragma unroll
+    for (int row_in_cta = 0; row_in_cta < RowsPerCTA; ++row_in_cta) {
+        const int row = row_start + row_in_cta;
+        input_ptrs[row_in_cta] =
+            row < M ? inputs + row * K + input_k_offset : inputs;
+    }
+
+    float partial[RowsPerCTA][kOutputsPerBlock] = {};
+    for (int k_idx = threadIdx.x * elements_per_thread;
+         k_idx + elements_per_thread <= K * kOutputInterleave;
+         k_idx += kBlockSize * elements_per_thread) {
+        alignas(16) uint32_t local_w[kOutputsPerBlock][4];
+        uint32_t w_low[kOutputsPerBlock][4];
+        uint32_t w_high[kOutputsPerBlock][4];
+        float scale_w[kOutputsPerBlock];
+
+        // Load and unpack each output tile once, then reuse it across query rows.
+        #pragma unroll
+        for (int out_idx = 0; out_idx < kOutputsPerBlock; ++out_idx) {
+            *reinterpret_cast<uint4*>(local_w[out_idx]) =
+                *reinterpret_cast<const uint4*>(
+                    block_weight + (out_idx * kOutputInterleave * K + k_idx) / 8);
+            if constexpr (std::is_same_v<T, half>) {
+                scale_w[out_idx] =
+                    __half2float(*(scale_ptr + out_idx * kOutputInterleave));
+            } else {
+                scale_w[out_idx] =
+                    __bfloat162float(*(scale_ptr + out_idx * kOutputInterleave));
+            }
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t packed = local_w[out_idx][w];
+                w_low[out_idx][w] = spread_nibbles(packed & 0xffff);
+                w_high[out_idx][w] = spread_nibbles(packed >> 16);
+            }
+        }
+
+        #pragma unroll
+        for (int row_in_cta = 0; row_in_cta < RowsPerCTA; ++row_in_cta) {
+            const int row = row_start + row_in_cta;
+            if (row < M) {
+                alignas(16) int8_t local_in[32];
+                *reinterpret_cast<int4*>(local_in) =
+                    *reinterpret_cast<const int4*>(input_ptrs[row_in_cta]);
+                *reinterpret_cast<int4*>(local_in + 16) =
+                    *reinterpret_cast<const int4*>(input_ptrs[row_in_cta] + 16);
+
+                int sum_a = 0;
+                #pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    sum_a += static_cast<int>(local_in[i]);
+                }
+
+                int a_low[4];
+                int a_high[4];
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const int k_even = w * 2;
+                    const int k_odd = k_even + 1;
+                    const uint32_t al =
+                        static_cast<uint8_t>(local_in[k_even + 0]) |
+                        (static_cast<uint8_t>(local_in[k_even + 8]) << 8) |
+                        (static_cast<uint8_t>(local_in[k_even + 16]) << 16) |
+                        (static_cast<uint8_t>(local_in[k_even + 24]) << 24);
+                    const uint32_t ah =
+                        static_cast<uint8_t>(local_in[k_odd + 0]) |
+                        (static_cast<uint8_t>(local_in[k_odd + 8]) << 8) |
+                        (static_cast<uint8_t>(local_in[k_odd + 16]) << 16) |
+                        (static_cast<uint8_t>(local_in[k_odd + 24]) << 24);
+                    a_low[w] = static_cast<int>(al);
+                    a_high[w] = static_cast<int>(ah);
+                }
+
+                #pragma unroll
+                for (int out_idx = 0; out_idx < kOutputsPerBlock; ++out_idx) {
+                    int acc = 0;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        asm volatile(
+                            "dp4a.s32.u32 %0, %1, %2, %3;\n"
+                            : "=r"(acc)
+                            : "r"(a_low[w]), "r"(w_low[out_idx][w]), "r"(acc));
+                        asm volatile(
+                            "dp4a.s32.u32 %0, %1, %2, %3;\n"
+                            : "=r"(acc)
+                            : "r"(a_high[w]), "r"(w_high[out_idx][w]), "r"(acc));
+                    }
+                    acc -= 8 * sum_a;
+                    partial[row_in_cta][out_idx] +=
+                        static_cast<float>(acc) * scale_w[out_idx];
+                }
+                input_ptrs[row_in_cta] += input_forward;
+            }
+        }
+        scale_ptr += scale_forward;
+    }
+
+    __shared__ float reduction[kBlockSize / kWarpSize * 2]
+                              [RowsPerCTA * kOutputsPerBlock * kOutputInterleave];
+    #pragma unroll
+    for (int row_in_cta = 0; row_in_cta < RowsPerCTA; ++row_in_cta) {
+        #pragma unroll
+        for (int idx = 0; idx < kOutputsPerBlock; ++idx) {
+            partial[row_in_cta][idx] +=
+                __shfl_xor_sync(0xffffffff, partial[row_in_cta][idx], 16);
+            partial[row_in_cta][idx] +=
+                __shfl_xor_sync(0xffffffff, partial[row_in_cta][idx], 8);
+            partial[row_in_cta][idx] +=
+                __shfl_xor_sync(0xffffffff, partial[row_in_cta][idx], 1);
+        }
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x / kWarpSize;
+    const int lane = threadIdx.x % kWarpSize;
+    if (lane == 0 || lane == 2 || lane == 4 || lane == 6) {
+        #pragma unroll
+        for (int row_in_cta = 0; row_in_cta < RowsPerCTA; ++row_in_cta) {
+            #pragma unroll
+            for (int idx = 0; idx < kOutputsPerBlock; ++idx) {
+                const int shared_idx =
+                    row_in_cta * kOutputsPerBlock * kOutputInterleave +
+                    idx * kOutputInterleave + lane / 2;
+                reduction[warp][shared_idx] = partial[row_in_cta][idx];
+            }
+        }
+    }
+    __syncthreads();
+
+    constexpr int outputs_per_row = kOutputsPerBlock * kOutputInterleave;
+    for (int idx = threadIdx.x; idx < RowsPerCTA * outputs_per_row; idx += kBlockSize) {
+        const int row_in_cta = idx / outputs_per_row;
+        const int row = row_start + row_in_cta;
+        if (row < M) {
+            const int output_idx = idx % outputs_per_row;
+            float val = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kBlockSize / kWarpSize; ++w) {
+                val += reduction[w][idx];
+            }
+            const float scale_a = scale_a_ptr != nullptr
+                ? scale_a_ptr[row * scale_a_stride]
+                : scale_a_val;
+            T result = from_float<T>(val * scale_a);
+            if constexpr (HasResidual) {
+                result = add_in_output_dtype(
+                    result, residual[row * N + block_output_offset + output_idx]);
+            }
+            outputs[row * N + block_output_offset + output_idx] = result;
+        }
     }
 }
 
@@ -834,32 +1022,61 @@ extern "C" int xqt_awq_w4a8_sm89_decode(
     const float* scale_a_ptr,
     float scale_a_val,
     void* output,
+    int m,
     int n,
     int k,
+    int scale_a_stride,
     int scalar_kind,
     cudaStream_t stream) {
-    int const blocks = n / (kOutputsPerBlock * kOutputInterleave);
     int const threads = kBlockSize;
     if (scalar_kind == 0) {
-        w4a8_dp4a_gemv_kernel<half, false><<<blocks, threads, 0, stream>>>(
-            static_cast<const int8_t*>(inputs_int8),
-            static_cast<const uint32_t*>(qweight),
-            static_cast<const half*>(scales),
-            scale_a_ptr,
-            scale_a_val,
-            nullptr,
-            static_cast<half*>(output),
-            k, n);
+        if (m == 1) {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), m);
+            w4a8_dp4a_gemv_kernel<half, false><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const half*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                nullptr,
+                static_cast<half*>(output),
+                k, n, scale_a_stride);
+        } else {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), (m + 3) / 4);
+            w4a8_dp4a_gemv_rows_kernel<half, false, 4><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const half*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                nullptr,
+                static_cast<half*>(output),
+                m, k, n, scale_a_stride);
+        }
     } else if (scalar_kind == 1) {
-        w4a8_dp4a_gemv_kernel<__nv_bfloat16, false><<<blocks, threads, 0, stream>>>(
-            static_cast<const int8_t*>(inputs_int8),
-            static_cast<const uint32_t*>(qweight),
-            static_cast<const __nv_bfloat16*>(scales),
-            scale_a_ptr,
-            scale_a_val,
-            nullptr,
-            static_cast<__nv_bfloat16*>(output),
-            k, n);
+        if (m == 1) {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), m);
+            w4a8_dp4a_gemv_kernel<__nv_bfloat16, false><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const __nv_bfloat16*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                nullptr,
+                static_cast<__nv_bfloat16*>(output),
+                k, n, scale_a_stride);
+        } else {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), (m + 3) / 4);
+            w4a8_dp4a_gemv_rows_kernel<__nv_bfloat16, false, 4><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const __nv_bfloat16*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                nullptr,
+                static_cast<__nv_bfloat16*>(output),
+                m, k, n, scale_a_stride);
+        }
     } else {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -874,32 +1091,61 @@ extern "C" int xqt_awq_w4a8_sm89_decode_bias(
     float scale_a_val,
     const void* residual,
     void* output,
+    int m,
     int n,
     int k,
+    int scale_a_stride,
     int scalar_kind,
     cudaStream_t stream) {
-    int const blocks = n / (kOutputsPerBlock * kOutputInterleave);
     int const threads = kBlockSize;
     if (scalar_kind == 0) {
-        w4a8_dp4a_gemv_kernel<half, true><<<blocks, threads, 0, stream>>>(
-            static_cast<const int8_t*>(inputs_int8),
-            static_cast<const uint32_t*>(qweight),
-            static_cast<const half*>(scales),
-            scale_a_ptr,
-            scale_a_val,
-            static_cast<const half*>(residual),
-            static_cast<half*>(output),
-            k, n);
+        if (m == 1) {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), m);
+            w4a8_dp4a_gemv_kernel<half, true><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const half*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                static_cast<const half*>(residual),
+                static_cast<half*>(output),
+                k, n, scale_a_stride);
+        } else {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), (m + 3) / 4);
+            w4a8_dp4a_gemv_rows_kernel<half, true, 4><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const half*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                static_cast<const half*>(residual),
+                static_cast<half*>(output),
+                m, k, n, scale_a_stride);
+        }
     } else if (scalar_kind == 1) {
-        w4a8_dp4a_gemv_kernel<__nv_bfloat16, true><<<blocks, threads, 0, stream>>>(
-            static_cast<const int8_t*>(inputs_int8),
-            static_cast<const uint32_t*>(qweight),
-            static_cast<const __nv_bfloat16*>(scales),
-            scale_a_ptr,
-            scale_a_val,
-            static_cast<const __nv_bfloat16*>(residual),
-            static_cast<__nv_bfloat16*>(output),
-            k, n);
+        if (m == 1) {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), m);
+            w4a8_dp4a_gemv_kernel<__nv_bfloat16, true><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const __nv_bfloat16*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                static_cast<const __nv_bfloat16*>(residual),
+                static_cast<__nv_bfloat16*>(output),
+                k, n, scale_a_stride);
+        } else {
+            dim3 const blocks(n / (kOutputsPerBlock * kOutputInterleave), (m + 3) / 4);
+            w4a8_dp4a_gemv_rows_kernel<__nv_bfloat16, true, 4><<<blocks, threads, 0, stream>>>(
+                static_cast<const int8_t*>(inputs_int8),
+                static_cast<const uint32_t*>(qweight),
+                static_cast<const __nv_bfloat16*>(scales),
+                scale_a_ptr,
+                scale_a_val,
+                static_cast<const __nv_bfloat16*>(residual),
+                static_cast<__nv_bfloat16*>(output),
+                m, k, n, scale_a_stride);
+        }
     } else {
         return static_cast<int>(cudaErrorInvalidValue);
     }
@@ -907,5 +1153,5 @@ extern "C" int xqt_awq_w4a8_sm89_decode_bias(
 }
 
 extern "C" const char* xqt_awq_w4a16_sm89_version() {
-    return "xqt-awq-w4a16-w4a8-sm89-v3";
+    return "xqt-awq-w4a16-w4a8-sm89-v4";
 }

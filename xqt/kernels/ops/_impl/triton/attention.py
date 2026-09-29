@@ -82,7 +82,7 @@ TRITON_ATTENTION_LENGTH_BUCKETS: tuple[str, ...] = (
 # IMPORTANT: every entry here is a *starting point*, not a measured winner.  The
 # only evidence-backed schedules in this module are the two exact decode presets
 # above.  The bucket tiles below must be validated (or rejected) by the A/B
-# harness in research/xqt-gemm/bench_sm89_triton_attention.py before anyone
+# harness in third_party/research/xqt-gemm/bench_sm89_triton_attention.py before anyone
 # reports a speedup for them.
 #
 # Key: (bucket, head_dim, input_dtype, causal).  A missing key falls back to

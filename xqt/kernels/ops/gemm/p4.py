@@ -14,6 +14,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from xqt.contracts.mxfp import decode_e8m0_scale, quantize_mxfp4_reference
+from xqt.contracts.packing_int4 import pack_subbyte_codes, unpack_subbyte_codes
+from xqt.contracts.precision_format import (
+    PrecisionFormatSpec,
+    resolve_precision_format,
+)
 
 from .contracts import (
     EpilogueSpec,
@@ -23,7 +29,7 @@ from .contracts import (
     PackedWeight,
     QuantSpec,
 )
-from .fp8 import FP8QuantizedTensor, quantize_fp8
+from .fp8 import FP8QuantizedTensor, fp8_format_spec, quantize_fp8
 from .layout import build_packed_weight, pack_int4_signed
 from .quantize import Int8ActivationQuantization, quantize_int8_activation
 from .reference import (
@@ -33,23 +39,16 @@ from .reference import (
 )
 
 
-FP4_E2M1_CODEBOOK: tuple[float, ...] = (
-    0.0,
-    0.5,
-    1.0,
-    1.5,
-    2.0,
-    3.0,
-    4.0,
-    6.0,
-    -0.0,
-    -0.5,
-    -1.0,
-    -1.5,
-    -2.0,
-    -3.0,
-    -4.0,
-    -6.0,
+_FP4_FORMAT_SPEC = resolve_precision_format("fp4")
+if _FP4_FORMAT_SPEC.codebook_values is None:
+    raise RuntimeError("fp4 E2M1 format is missing its codebook values")
+FP4_E2M1_CODEBOOK: tuple[float, ...] = _FP4_FORMAT_SPEC.codebook_values
+_FP4_E2M1_MAGNITUDES = tuple(sorted({abs(value) for value in FP4_E2M1_CODEBOOK}))
+if len(_FP4_E2M1_MAGNITUDES) != 8:
+    raise RuntimeError("FP4 E2M1 codebook must define eight magnitude levels")
+_FP4_E2M1_THRESHOLDS = tuple(
+    (lower + upper) / 2.0
+    for lower, upper in zip(_FP4_E2M1_MAGNITUDES, _FP4_E2M1_MAGNITUDES[1:])
 )
 FP4_FORMATS: tuple[str, ...] = ("fp4", "mxfp4", "nvfp4")
 W4A8_ACTIVATION_FORMATS: tuple[str, ...] = ("int8", "fp8_e4m3", "fp8_e5m2")
@@ -65,9 +64,10 @@ def _positive_scalar(value: torch.Tensor, *, name: str) -> torch.Tensor:
 
 
 def _canonical_fp4_format(format_name: str) -> str:
-    value = str(format_name).lower().strip()
-    aliases = {"fp4_e2m1": "fp4", "fp4_e2m1fn": "fp4"}
-    value = aliases.get(value, value)
+    try:
+        value = resolve_precision_format(format_name).name
+    except ValueError as exc:
+        raise ValueError(f"unsupported FP4 format {format_name!r}") from exc
     if value not in FP4_FORMATS:
         raise ValueError(f"unsupported FP4 format {format_name!r}")
     return value
@@ -82,10 +82,9 @@ def _group_count(columns: int, group_size: int) -> int:
 def _fp4_codes(values: torch.Tensor) -> torch.Tensor:
     """Quantize values already normalized to the E2M1 range."""
 
-    thresholds = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
     absolute = values.to(torch.float32).abs()
     codes = torch.zeros_like(absolute, dtype=torch.uint8)
-    for threshold in thresholds:
+    for threshold in _FP4_E2M1_THRESHOLDS:
         codes = codes + (absolute > threshold).to(torch.uint8)
     return codes + torch.signbit(values).to(torch.uint8) * 8
 
@@ -93,7 +92,7 @@ def _fp4_codes(values: torch.Tensor) -> torch.Tensor:
 def _pack_fp4_codes(codes: torch.Tensor) -> torch.Tensor:
     if codes.ndim != 2 or codes.shape[1] % 2 != 0:
         raise ValueError("FP4 codes must be rank-2 with an even K")
-    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).to(torch.uint8).contiguous()
+    return pack_subbyte_codes(codes, format_name="fp4")
 
 
 def _unpack_fp4_codes(storage: torch.Tensor, *, padded_k: int) -> torch.Tensor:
@@ -102,20 +101,20 @@ def _unpack_fp4_codes(storage: torch.Tensor, *, padded_k: int) -> torch.Tensor:
     expected = (int(padded_k) + 1) // 2
     if int(storage.shape[1]) != expected:
         raise ValueError(f"FP4 storage must have {expected} columns, got {storage.shape[1]}")
-    low = storage & 0x0F
-    high = (storage >> 4) & 0x0F
-    return torch.stack((low, high), dim=-1).reshape(storage.shape[0], -1)[:, :padded_k]
-
-
-def _quantize_mxfp_scale(raw: torch.Tensor) -> torch.Tensor:
-    tiny = torch.finfo(torch.float32).tiny
-    safe = raw.to(torch.float32).clamp_min(tiny)
-    return torch.exp2(torch.ceil(torch.log2(safe))).where(raw > 0, torch.ones_like(raw))
+    return unpack_subbyte_codes(
+        storage,
+        padded_k,
+        format_name="fp4",
+    ).to(torch.uint8)
 
 
 def _quantize_nvfp4_scale(raw: torch.Tensor) -> torch.Tensor:
-    dtype = getattr(torch, "float8_e4m3fn", None)
-    if dtype is None:
+    scale_format = resolve_precision_format("nvfp4").scale
+    if scale_format is None:
+        raise RuntimeError("NVFP4 format is missing its scale descriptor")
+    try:
+        dtype = fp8_format_spec(scale_format.dtype).torch_dtype
+    except ValueError:
         return raw.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny)
     try:
         encoded = raw.to(torch.float32).clamp_max(float(torch.finfo(dtype).max)).to(dtype)
@@ -144,6 +143,12 @@ class FP4QuantizedTensor:
             raise ValueError("FP4 logical_shape must be a rank-2 tuple")
         if int(self.group_size) <= 0:
             raise ValueError("FP4 group_size must be positive")
+        scale_format = self.precision_format.scale
+        if scale_format is not None and scale_format.block_size is not None:
+            if int(self.group_size) != scale_format.block_size:
+                raise ValueError(
+                    f"{format_name} requires group_size={scale_format.block_size}"
+                )
         n, k = (int(self.logical_shape[0]), int(self.logical_shape[1]))
         if n <= 0 or k <= 0 or int(self.padded_k) < k:
             raise ValueError("FP4 logical_shape/padded_k are invalid")
@@ -155,18 +160,32 @@ class FP4QuantizedTensor:
         expected_scale = (n, _group_count(int(self.padded_k), int(self.group_size)))
         if tuple(self.scale.shape) != expected_scale:
             raise ValueError(f"FP4 scale must have shape {expected_scale}, got {tuple(self.scale.shape)}")
-        if not bool(torch.isfinite(self.scale.to(torch.float32)).all()) or bool((self.scale <= 0).any()):
+        scale_values = (
+            decode_e8m0_scale(self.scale)
+            if format_name == "mxfp4"
+            else self.scale.to(torch.float32)
+        )
+        if not bool(torch.isfinite(scale_values).all()) or bool((scale_values <= 0).any()):
             raise ValueError("FP4 scales must be finite and positive")
         if format_name == "nvfp4":
             object.__setattr__(self, "global_scale", _positive_scalar(self.global_scale, name="NVFP4 global_scale"))
         elif self.global_scale is not None:
             raise ValueError("global_scale is only valid for NVFP4")
 
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.format_name)
+
     def dequantize(self, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         codes = _unpack_fp4_codes(self.storage, padded_k=self.padded_k)
         codebook = torch.tensor(FP4_E2M1_CODEBOOK, device=self.storage.device, dtype=torch.float32)
         values = codebook[codes.long()]
-        expanded = self.scale.to(device=values.device, dtype=torch.float32).repeat_interleave(
+        scale_values = (
+            decode_e8m0_scale(self.scale)
+            if self.format_name == "mxfp4"
+            else self.scale.to(dtype=torch.float32)
+        )
+        expanded = scale_values.to(device=values.device).repeat_interleave(
             int(self.group_size), dim=1
         )[:, : self.padded_k]
         if self.format_name == "nvfp4":
@@ -234,16 +253,29 @@ def quantize_fp4_reference(
     if not isinstance(values, torch.Tensor) or values.ndim != 2:
         raise ValueError("FP4 quantization expects a rank-2 tensor [rows, cols]")
     format_name = _canonical_fp4_format(format_name)
-    default_group = {"fp4": 32, "mxfp4": 32, "nvfp4": 16}[format_name]
+    format_spec = resolve_precision_format(format_name)
+    fixed_block_size = (
+        None if format_spec.scale is None else format_spec.scale.block_size
+    )
+    default_group = fixed_block_size or 32
     normalized_group = default_group if group_size is None else int(group_size)
     if normalized_group <= 0:
         raise ValueError("FP4 group_size must be positive")
-    if format_name == "mxfp4" and normalized_group != 32:
-        raise ValueError("MXFP4 uses group_size=32")
-    if format_name == "nvfp4" and normalized_group != 16:
-        raise ValueError("NVFP4 uses group_size=16")
+    if fixed_block_size is not None and normalized_group != fixed_block_size:
+        raise ValueError(f"{format_name} uses group_size={fixed_block_size}")
     if not bool(torch.isfinite(values.to(torch.float32)).all()):
         raise ValueError("FP4 quantization requires finite input values")
+    if format_name == "mxfp4":
+        artifact = quantize_mxfp4_reference(values)
+        return FP4QuantizedTensor(
+            storage=artifact.storage,
+            scale=artifact.scale,
+            format_name="mxfp4",
+            group_size=artifact.group_size,
+            logical_shape=artifact.logical_shape,
+            padded_k=artifact.padded_k,
+            source=source,
+        )
     rows, cols = (int(values.shape[0]), int(values.shape[1]))
     padded_k = _group_count(cols, normalized_group) * normalized_group
     if padded_k % 2:
@@ -253,8 +285,6 @@ def quantize_fp4_reference(
     absmax = grouped.abs().amax(dim=-1)
     if format_name == "fp4":
         scale = absmax.clamp_min(1e-8) / 6.0
-    elif format_name == "mxfp4":
-        scale = _quantize_mxfp_scale(absmax / 6.0)
     else:
         resolved_global = _positive_scalar(global_scale, name="NVFP4 global_scale")
         scale = _quantize_nvfp4_scale(absmax * (resolved_global / 6.0))

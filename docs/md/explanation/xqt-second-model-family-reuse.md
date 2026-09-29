@@ -59,7 +59,7 @@ XQT-017 的核心目标在于:
    - 组件数: 4 个组件分组 (`attention`, `norm`, `router`, `other`)
    - 拓扑一致性: `is_consistent = True`, 生成唯一拓扑指纹 `39caf93b742c...`
 2. **Quant Pair 规范化发布**:
-   - 导出目录: `research/xqt-gemm/artifacts/deploy_flux2_klein_nvfp4/`
+   - 导出目录: `third_party/research/xqt-gemm/artifacts/deploy_flux2_klein_nvfp4/`
    - 产物结构: `model.safetensors` + `quant.json` (含 SHA256 摘要, Lineage DAG 与 `sm_89` 硬件门禁)
 3. **独立 Python 子进程部署重载 (Zero Parent Leak)**:
    - 全新 Python 解释器子进程加载产物, 父进程显存零泄漏.

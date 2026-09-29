@@ -2,7 +2,7 @@
 
 本文承接 [XQT 改进路线图](xqt-improvement-roadmap.md), 定义可逐项落地实施的详细目标, 源码依据, 任务依赖, 回归测试方案与完成验收标准. 本文不描述当前全部能力, 不定义已实现的新 API, 不替代源码和既有工程契约.
 
-制定日期: 2026-09-05. 最近审阅: 2026-09-06. 初始状态: 所有 17 项任务均为 `pending`. 本文将规划基线和后续实施状态严格分离: 未附完整测试, 硬件和 artifact 证据的 worktree 改动不改变任务状态. 本文是这批改进的唯一法定任务状态源; 长期保留目标与验收理由, 临时执行日志与大文件结果留在 `research/` 或既有 artifact 目录.
+制定日期: 2026-09-05. 最近审阅: 2026-09-06. 初始状态: 所有 17 项任务均为 `pending`. 本文将规划基线和后续实施状态严格分离: 未附完整测试, 硬件和 artifact 证据的 worktree 改动不改变任务状态. 本文是这批改进的唯一法定任务状态源; 长期保留目标与验收理由, 临时执行日志与大文件结果留在 `third_party/research/` 或既有 artifact 目录.
 
 ---
 
@@ -55,7 +55,7 @@ Session 内存状态不承诺在进程被强制终止,主机掉电或解释器�
 | Session stage, lineage, workflow schema | `xqt/FRAMEWORK.md`, `docs/md/architecture/xqt.md` | `docs/md/usage/xqt-workflows.md`, 公共 API 边界 | `docs/md/XQT.md` 的现状能力段与 HTML 阅读页 |
 | Quant / runtime contract, calibration 语义 | `xqt/FRAMEWORK.md`, `docs/md/architecture/xqt.md` | `docs/md/explanation/xqt-concepts.md`, `docs/md/XQT.md` | 任何完整模型性能或质量结论 |
 | Quant Pair 格式, loader 或 trust boundary | `xqt/FRAMEWORK.md`, `docs/md/architecture/xqt.md` | 使用层文档和 package 示例 | 将 `.pt` / pickle 写成可安全读取不可信输入 |
-| Benchmark, acceptance, target freeze | 本文和路线图中的规划段 | `research/` 的原始证据与冻结记录 | 在未完成 L3 前把 synthetic / 局部结果写成整模事实 |
+| Benchmark, acceptance, target freeze | 本文和路线图中的规划段 | `third_party/research/` 的原始证据与冻结记录 | 在未完成 L3 前把 synthetic / 局部结果写成整模事实 |
 | 新模型 profile / adapter / 导出路径 | `xqt/FRAMEWORK.md`, `docs/md/architecture/xqt.md` | `docs/md/XQT.md`, 使用层和 HTML 阅读页 | 将 `planned` 或 preflight 结果写成 executable 能力 |
 
 ---
@@ -635,7 +635,7 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
   - **基准可复核性**: 拥有相同 checkpoint,输入 profile 与冻结软件/硬件环境的开发者, 必须能重放命令并在预先记录的统计波动范围内复现基线;
   - **显存安全边界**: 基线和候选均不得超过基于实测可用显存冻结的安全边界. OOM,动态 workspace 扩张或无足够安全余量的候选应记录为拒绝或 `not_decided`, 不能以单次侥幸运行通过.
 - **验收与测试要求**:
-  - 产出包含完整软硬件环境信息的 Baseline 测定报告, 归档至 `research/` 或指定 artifact 目录;
+  - 产出包含完整软硬件环境信息的 Baseline 测定报告, 归档至 `third_party/research/` 或指定 artifact 目录;
   - 待冻结决策表中的数值容差与性能门槛全部填写完成并锁定;
   - 用同一 freeze 中的至少一个独立重放 run 验证 baseline 统计落在预先记录的波动规则内. 若不满足, 先修正测量稳定性或将 target 标为 `not_decided`, 不得直接开始候选性能宣称.
 - **非目标**: 不在无模型权重或无硬件时虚构测量数据; 若资源不可获得, 标记为 `blocked` 并启动备选模型流程.
@@ -803,7 +803,7 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
 
 ## 8. 完成记录模板与归档
 
-任务完成时, 在本节追加规范记录. 大段日志, benchmark 数据表格与 profiler 产物应保存于 `research/` 或工作区 artifact 目录并通过链接引用.
+任务完成时, 在本节追加规范记录. 大段日志, benchmark 数据表格与 profiler 产物应保存于 `third_party/research/` 或工作区 artifact 目录并通过链接引用.
 
 ```text
 ================================================================================
@@ -861,7 +861,7 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
   - 测试结果统计: 1650+ passed, 5 skipped (无未声明伪绿)
   - 已验证失败分支: 语法扫描与未定义符号拦截
 证据文件索引:
-  - 详细日志路径: research/xqt-gemm/artifacts/2026-09-06-baseline-run.log
+  - 详细日志路径: third_party/research/xqt-gemm/artifacts/2026-09-06-baseline-run.log
 后续承接任务: XQT-002, XQT-014
 ================================================================================
 
@@ -1136,8 +1136,8 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
     - 峰值显存: memory.peak_allocated_bytes = 7856333312 B (7492.39 MB)
     - 门槛冻结: Speedup >= 1.15x (Candidate Latency <= 66.53 ms), Cosine Similarity >= 0.995, Max Relative Error <= 0.05, 显存限制 <= 12000 MB
 证据文件索引:
-  - 基准报告路径: research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json
-  - 详细文档路径: research/xqt-gemm/2026-09-06-flux2-klein-4b-baseline-freeze.md
+  - 基准报告路径: third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json
+  - 详细文档路径: third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-baseline-freeze.md
 后续承接任务: XQT-015
 ================================================================================
 
@@ -1150,7 +1150,7 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
   - 源码 commit: 9d254042f268e3bf5a9f9ab546fcf738c0b494a4
   - 已完成依赖: XQT-001, XQT-003, XQT-004, XQT-007, XQT-013, XQT-014
 改动范围与关键决策:
-  - 修改模块清单: scripts/run_flux2_klein_ablation_pipeline.py, research/xqt-gemm/
+  - 修改模块清单: scripts/run_flux2_klein_ablation_pipeline.py, third_party/research/xqt-gemm/
   - 采纳的关键设计决策: 运行全链路消融实验 (Fused Graph -> CUDA Graph Block Replay -> Torch Compile Inductor). 严格遵循 XQT 语义诚实性规约, 实测 NVFP4 跨 Checkpoint 因余弦相似度 0.34984 如实判定为 REJECTED 并作为低比特诊断归档; Candidate 1 全流程通过所有门禁被正式 ACCEPTED
 回归测试与验证结果:
   - 执行命令与测试环境: python scripts/run_flux2_klein_ablation_pipeline.py (RTX 4070 Ti SUPER)
@@ -1161,8 +1161,8 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
     - 最大相对误差: max_relative_error = 0.03316 (<= 0.05 门槛)
     - 判定结果: ACCEPTED
 证据文件索引:
-  - 消融研究报告: research/xqt-gemm/2026-09-06-flux2-klein-4b-ablation-study.md
-  - 机器可读产物: research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-ablation-report.json
+  - 消融研究报告: third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-ablation-study.md
+  - 机器可读产物: third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-ablation-report.json
 后续承接任务: XQT-016
 ================================================================================
 
@@ -1186,8 +1186,8 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
     - 重载输出与原始输出余弦相似度: 1.0, 相对误差: 0.0
     - 负向拦截: 篡改 SHA256 成功拦截, ../../ 路径逃逸成功拦截, sm_99 架构不匹配成功拦截
 证据文件索引:
-  - 部署报告路径: research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-deployment-report.json
-  - 详细文档路径: research/xqt-gemm/2026-09-06-flux2-klein-4b-deployment-study.md
+  - 部署报告路径: third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-deployment-report.json
+  - 详细文档路径: third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-deployment-study.md
 后续承接任务: XQT-017
 ================================================================================
 
@@ -1214,8 +1214,8 @@ XQT-002 与 XQT-003 必须共同实现下面的状态边界. 表中 "恢复 sour
     - 负向防御拦截: SHA256 篡改拦截 PASS, 路径逃逸拦截 PASS, sm_99 架构不匹配拦截 PASS
   - 首个模型回归: FLUX.2 Klein BF16 100% 保持绿色通过, 全量 1671 项测试全绿通过
 证据文件索引:
-  - 复用报告路径: research/xqt-gemm/artifacts/2026-09-06-second-model-family-reuse-report.json
-  - 详细文档路径: docs/md/explanation/xqt-second-model-family-reuse.md, research/xqt-gemm/2026-09-06-second-model-family-reuse-report.md
+  - 复用报告路径: third_party/research/xqt-gemm/artifacts/2026-09-06-second-model-family-reuse-report.json
+  - 详细文档路径: docs/md/explanation/xqt-second-model-family-reuse.md, third_party/research/xqt-gemm/2026-09-06-second-model-family-reuse-report.md
 后续承接任务: 全部 17 项任务已闭环完成 (全量 M0 至 M5 里程碑交付)
 ================================================================================
 

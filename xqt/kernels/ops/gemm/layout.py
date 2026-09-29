@@ -7,6 +7,14 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from xqt.contracts.packing_int4 import (
+    pack_subbyte_codes,
+    pack_subbyte_values,
+    unpack_subbyte_codes,
+    unpack_subbyte_values,
+)
+from xqt.contracts.precision_format import resolve_precision_format
+
 from .contracts import PackedWeight, PackedWeightMetadata, QuantSpec
 
 
@@ -77,6 +85,34 @@ def expected_activation_scale_shape(
     raise ValueError(f"unsupported activation scale granularity: {granularity!r}")
 
 
+def _torch_storage_dtype(storage_dtype: str) -> torch.dtype | None:
+    name = str(storage_dtype).split(".")[-1]
+    value = getattr(torch, name, None)
+    return value if isinstance(value, torch.dtype) else None
+
+
+def _require_torch_storage_dtype(
+    storage_dtype: str,
+    *,
+    format_name: str,
+    role: str,
+) -> torch.dtype:
+    dtype = _torch_storage_dtype(storage_dtype)
+    if dtype is None:
+        try:
+            format_spec = resolve_precision_format(storage_dtype, allow_none=True)
+        except ValueError:
+            format_spec = None
+        if format_spec is not None:
+            dtype = _torch_storage_dtype(format_spec.storage_dtype)
+    if dtype is None:
+        raise ValueError(
+            f"{format_name} {role} storage dtype {storage_dtype!r} "
+            "is not available as a PyTorch dtype"
+        )
+    return dtype
+
+
 def pack_int4_signed(values: torch.Tensor) -> torch.Tensor:
     """Pack signed INT4 values using the canonical low-nibble-first order."""
 
@@ -84,13 +120,7 @@ def pack_int4_signed(values: torch.Tensor) -> torch.Tensor:
         raise ValueError("INT4 values must be rank-2 [N,K]")
     if values.dtype not in {torch.int8, torch.int16, torch.int32, torch.int64}:
         raise TypeError("INT4 values must use an integer dtype")
-    values_i = values.to(torch.int16)
-    if bool(((values_i < -8) | (values_i > 7)).any()):
-        raise ValueError("signed INT4 values must be in [-8, 7]")
-    if values_i.shape[1] % 2:
-        values_i = F.pad(values_i, (0, 1), value=0)
-    encoded = torch.where(values_i < 0, values_i + 16, values_i).to(torch.uint8)
-    return (encoded[:, 0::2] | (encoded[:, 1::2] << 4)).contiguous()
+    return pack_subbyte_values(values, format_name="int4")
 
 
 def pack_int4_unsigned(values: torch.Tensor) -> torch.Tensor:
@@ -100,13 +130,7 @@ def pack_int4_unsigned(values: torch.Tensor) -> torch.Tensor:
         raise ValueError("INT4 values must be rank-2 [N,K]")
     if values.dtype not in {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}:
         raise TypeError("INT4 values must use an integer dtype")
-    values_i = values.to(torch.int16)
-    if bool(((values_i < 0) | (values_i > 15)).any()):
-        raise ValueError("unsigned INT4 values must be in [0, 15]")
-    if values_i.shape[1] % 2:
-        values_i = F.pad(values_i, (0, 1), value=0)
-    encoded = values_i.to(torch.uint8)
-    return (encoded[:, 0::2] | (encoded[:, 1::2] << 4)).contiguous()
+    return pack_subbyte_values(values, format_name="uint4")
 
 
 def pack_int2_signed(values: torch.Tensor) -> torch.Tensor:
@@ -116,20 +140,7 @@ def pack_int2_signed(values: torch.Tensor) -> torch.Tensor:
         raise ValueError("INT2 values must be rank-2 [N,K]")
     if values.dtype not in {torch.int8, torch.int16, torch.int32, torch.int64}:
         raise TypeError("INT2 values must use an integer dtype")
-    values_i = values.to(torch.int16)
-    if bool(((values_i < -2) | (values_i > 1)).any()):
-        raise ValueError("signed INT2 values must be in [-2, 1]")
-    if values_i.shape[1] % 4:
-        values_i = F.pad(values_i, (0, 4 - values_i.shape[1] % 4), value=0)
-    codes = (values_i + 2).to(torch.uint8)
-    groups = codes.reshape(codes.shape[0], -1, 4)
-    packed = (
-        groups[:, :, 0]
-        | (groups[:, :, 1] << 2)
-        | (groups[:, :, 2] << 4)
-        | (groups[:, :, 3] << 6)
-    )
-    return packed.contiguous()
+    return pack_subbyte_values(values, format_name="int2")
 
 
 def unpack_int2(packed: torch.Tensor, *, logical_k: int) -> torch.Tensor:
@@ -139,17 +150,7 @@ def unpack_int2(packed: torch.Tensor, *, logical_k: int) -> torch.Tensor:
         raise TypeError("INT2 storage must be uint8 rank-2")
     if int(logical_k) <= 0 or int(packed.shape[1]) != (int(logical_k) + 3) // 4:
         raise ValueError("INT2 storage columns must match ceil(logical_k / 4)")
-    codes = torch.stack(
-        (
-            packed & 0x03,
-            (packed >> 2) & 0x03,
-            (packed >> 4) & 0x03,
-            (packed >> 6) & 0x03,
-        ),
-        dim=-1,
-    ).reshape(packed.shape[0], -1)[:, : int(logical_k)]
-    signed = (codes.to(torch.int16) - 2).to(torch.int8)
-    return signed.contiguous()
+    return unpack_subbyte_values(packed, logical_k, format_name="int2").contiguous()
 
 
 def pack_int3_signed(values: torch.Tensor) -> torch.Tensor:
@@ -159,31 +160,7 @@ def pack_int3_signed(values: torch.Tensor) -> torch.Tensor:
         raise ValueError("INT3 values must be rank-2 [N,K]")
     if values.dtype not in {torch.int8, torch.int16, torch.int32, torch.int64}:
         raise TypeError("INT3 values must use an integer dtype")
-    values_i = values.to(torch.int16)
-    if bool(((values_i < -4) | (values_i > 3)).any()):
-        raise ValueError("signed INT3 values must be in [-4, 3]")
-    if values_i.shape[1] % 8:
-        values_i = F.pad(values_i, (0, 8 - values_i.shape[1] % 8), value=0)
-    codes = (values_i + 4).to(torch.uint8)
-    groups = codes.reshape(codes.shape[0], -1, 8)
-    byte0 = (
-        groups[:, :, 0]
-        | (groups[:, :, 1] << 3)
-        | ((groups[:, :, 2] & 0x03) << 6)
-    )
-    byte1 = (
-        ((groups[:, :, 2] >> 2) & 0x01)
-        | (groups[:, :, 3] << 1)
-        | (groups[:, :, 4] << 4)
-        | ((groups[:, :, 5] & 0x01) << 7)
-    )
-    byte2 = (
-        ((groups[:, :, 5] >> 1) & 0x03)
-        | (groups[:, :, 6] << 2)
-        | (groups[:, :, 7] << 5)
-    )
-    packed = torch.stack((byte0, byte1, byte2), dim=-1).reshape(codes.shape[0], -1)
-    return packed.contiguous()
+    return pack_subbyte_values(values, format_name="int3")
 
 
 def unpack_int3(packed: torch.Tensor, *, logical_k: int) -> torch.Tensor:
@@ -194,23 +171,7 @@ def unpack_int3(packed: torch.Tensor, *, logical_k: int) -> torch.Tensor:
     groups_per_row = (int(logical_k) + 7) // 8
     if int(logical_k) <= 0 or int(packed.shape[1]) != groups_per_row * 3:
         raise ValueError("INT3 storage columns must match ceil(logical_k / 8) * 3")
-    groups = packed.reshape(packed.shape[0], groups_per_row, 3)
-    byte0, byte1, byte2 = groups[:, :, 0], groups[:, :, 1], groups[:, :, 2]
-    codes = torch.stack(
-        (
-            byte0 & 0x07,
-            (byte0 >> 3) & 0x07,
-            ((byte0 >> 6) & 0x03) | ((byte1 & 0x01) << 2),
-            (byte1 >> 1) & 0x07,
-            (byte1 >> 4) & 0x07,
-            ((byte1 >> 7) & 0x01) | ((byte2 & 0x03) << 1),
-            (byte2 >> 2) & 0x07,
-            (byte2 >> 5) & 0x07,
-        ),
-        dim=-1,
-    ).reshape(packed.shape[0], -1)[:, : int(logical_k)]
-    signed = (codes.to(torch.int16) - 4).to(torch.int8)
-    return signed.contiguous()
+    return unpack_subbyte_values(packed, logical_k, format_name="int3").contiguous()
 
 
 def _unpack_int32_codes(
@@ -577,9 +538,11 @@ def unpack_int4(
         raise TypeError("packed INT4 weights must be uint8 rank-2")
     if int(logical_k) <= 0 or packed.shape[1] < (int(logical_k) + 1) // 2:
         raise ValueError("logical_k is incompatible with packed INT4 shape")
-    low = packed & 0x0F
-    high = (packed >> 4) & 0x0F
-    values = torch.stack((low, high), dim=-1).reshape(packed.shape[0], -1)[:, :logical_k]
+    values = unpack_subbyte_codes(
+        packed,
+        logical_k,
+        format_name="int4" if signed else "uint4",
+    )
     if signed:
         return torch.where(values >= 8, values.to(torch.int16) - 16, values.to(torch.int16)).to(torch.int8)
     return values.to(torch.uint8)
@@ -653,41 +616,45 @@ def build_packed_weight(
     n, k = int(logical_shape[0]), int(logical_shape[1])
     if qweight.ndim != 2 or int(qweight.shape[0]) != n:
         raise ValueError("qweight must have shape [N, packed-or-logical-K]")
+    format_spec = spec.weight_format
     if padded_k is None:
         padded_k = k
-    if spec.weight_dtype in {"int4", "fp4", "mxfp4", "nvfp4"}:
-        if spec.weight_dtype in {"fp4", "mxfp4", "nvfp4"} and qweight.dtype != torch.uint8:
-            raise TypeError("FP4-family qweight must use torch.uint8 packed storage")
-        expected_columns = (int(padded_k) + 1) // 2
+    if format_spec.packing is not None:
+        packing = format_spec.packing
+        expected_dtype = _require_torch_storage_dtype(
+            format_spec.storage_dtype,
+            format_name=format_spec.name,
+            role="weight",
+        )
+        if qweight.dtype != expected_dtype:
+            raise TypeError(
+                f"{format_spec.name} packed qweight must use {format_spec.storage_dtype} storage"
+            )
+        expected_columns = packing.storage_bytes_for(int(padded_k))
         if int(qweight.shape[1]) != expected_columns:
             raise ValueError(
-                f"packed 4-bit qweight must have {expected_columns} columns, got {qweight.shape[1]}"
+                f"packed {format_spec.name} qweight must have {expected_columns} columns, "
+                f"got {qweight.shape[1]}"
             )
-        packed_bits: int | None = 4
-        nibble_order: str | None = "low_high"
-    elif spec.weight_dtype == "int2":
-        if qweight.dtype != torch.uint8:
-            raise TypeError("INT2 qweight must use torch.uint8 packed storage")
-        expected_columns = (int(padded_k) + 3) // 4
-        if int(qweight.shape[1]) != expected_columns:
-            raise ValueError(
-                f"packed INT2 qweight must have {expected_columns} columns, got {qweight.shape[1]}"
+        packed_bits = format_spec.bits
+        nibble_order = (
+            None
+            if format_spec.bits != 4
+            else ("low_high" if packing.value_order == "low_first" else "high_low")
+        )
+    elif format_spec.family == "codebook":
+        expected_dtype = _require_torch_storage_dtype(
+            format_spec.storage_dtype,
+            format_name=format_spec.name,
+            role="codebook index",
+        )
+        if qweight.dtype != expected_dtype:
+            raise TypeError(
+                f"{format_spec.name} codebook indices must use "
+                f"{format_spec.storage_dtype} storage"
             )
-        packed_bits = 2
-        nibble_order = None
-    elif spec.weight_dtype == "int3":
-        if qweight.dtype != torch.uint8:
-            raise TypeError("INT3 qweight must use torch.uint8 packed storage")
-        expected_columns = ((int(padded_k) + 7) // 8) * 3
-        if int(qweight.shape[1]) != expected_columns:
-            raise ValueError(
-                f"packed INT3 qweight must have {expected_columns} columns, got {qweight.shape[1]}"
-            )
-        packed_bits = 3
-        nibble_order = None
-    elif spec.weight_dtype == "codebook":
-        if qweight.dtype != torch.uint8:
-            raise TypeError("codebook indices must use torch.uint8")
+        if qweight.dtype == torch.bool or qweight.is_floating_point() or qweight.is_complex():
+            raise TypeError("codebook indices must use an integer tensor dtype")
         if codebook is None or codebook.ndim != 2:
             raise ValueError("codebook packed weights require a rank-2 codebook tensor")
         if codebook.dtype not in {torch.float16, torch.float32, torch.bfloat16}:
@@ -702,27 +669,26 @@ def build_packed_weight(
             raise ValueError(
                 f"codebook indices must have {expected_columns} columns, got {qweight.shape[1]}"
             )
-        if bool((qweight.to(torch.int64) >= codebook.shape[0]).any()):
+        indices = qweight.to(torch.int64)
+        if bool(((indices < 0) | (indices >= codebook.shape[0])).any()):
             raise ValueError("codebook indices out of range")
         packed_bits = None
         nibble_order = None
     else:
         if int(qweight.shape[1]) != int(padded_k):
-            raise ValueError("non-INT4 qweight must use padded logical K columns")
+            raise ValueError(f"{format_spec.name} qweight must use padded logical K columns")
+        expected_dtype = _require_torch_storage_dtype(
+            format_spec.storage_dtype,
+            format_name=format_spec.name,
+            role="weight",
+        )
+        if qweight.dtype != expected_dtype:
+            raise TypeError(
+                f"{format_spec.name} qweight must use {format_spec.storage_dtype} storage"
+            )
         packed_bits = None
         nibble_order = None
-    if spec.weight_dtype in {
-        "int4",
-        "int8",
-        "int3",
-        "int2",
-        "fp8_e4m3",
-        "fp8_e5m2",
-        "fp4",
-        "mxfp4",
-        "nvfp4",
-        "codebook",
-    }:
+    if format_spec.requires_weight_scale:
         _validate_scale_tensor(
             scales,
             logical_shape=(n, int(padded_k)),
@@ -730,6 +696,13 @@ def build_packed_weight(
             group_size=spec.group_size,
             name="scales",
         )
+        if format_spec.scale is not None:
+            scale_dtype = _require_torch_storage_dtype(
+                format_spec.scale.storage_dtype,
+                format_name=format_spec.name,
+                role="scale",
+            )
+            scales = scales.detach().to(dtype=scale_dtype).contiguous()
         if zero_points is not None:
             _validate_scale_tensor(
                 zero_points,
@@ -755,23 +728,33 @@ def build_packed_weight(
         # complement INT4 values.  Keep that distinction in the ABI.
         nibble_signed=(
             False
-            if spec.weight_dtype in {"fp4", "mxfp4", "nvfp4"}
-            else spec.symmetric
+            if format_spec.packing is not None and format_spec.is_float
+            else bool(format_spec.signed and spec.symmetric)
         ),
         local_shape=local_shape,
         shard_axis=shard_axis,
         global_scale=global_scale,
     )
-    if spec.weight_dtype == "nvfp4":
+    requires_global_scale = (
+        format_spec.scale is not None
+        and format_spec.scale.global_scale_dtype is not None
+    )
+    if requires_global_scale:
         if global_scale is None:
-            raise ValueError("NVFP4 packed weights require a scalar global_scale")
+            raise ValueError(f"{format_spec.name} packed weights require a scalar global_scale")
         if not isinstance(global_scale, torch.Tensor) or global_scale.numel() != 1:
-            raise ValueError("NVFP4 global_scale must be a scalar tensor")
+            raise ValueError(f"{format_spec.name} global_scale must be a scalar tensor")
         if not bool(torch.isfinite(global_scale).all()) or bool((global_scale <= 0).any()):
-            raise ValueError("NVFP4 global_scale must be finite and positive")
-        global_scale = global_scale.detach().to(dtype=torch.float32).reshape(())
+            raise ValueError(f"{format_spec.name} global_scale must be finite and positive")
+        global_scale_dtype = _require_torch_storage_dtype(
+            format_spec.scale.global_scale_dtype,
+            format_name=format_spec.name,
+            role="global scale",
+        )
+        global_scale = global_scale.to(dtype=global_scale_dtype)
+        global_scale = global_scale.detach().reshape(())
     elif global_scale is not None:
-        raise ValueError("global_scale is only valid for NVFP4 packed weights")
+        raise ValueError(f"global_scale is not defined by {format_spec.name}")
     return PackedWeight(
         qweight=qweight.contiguous(),
         scales=scales,

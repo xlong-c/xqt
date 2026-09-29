@@ -129,7 +129,7 @@ def _record(
             "method": "cuda_event_after_256MiB_l2_thrash",
             "cold_over_hot": 1.02,
         },
-        evidence_paths=("research/xqt-gemm/artifacts/example/baseline.json",),
+        evidence_paths=("third_party/research/xqt-gemm/artifacts/example/baseline.json",),
         created_at=_CREATED_AT,
         expires_at=expires_at,
     )

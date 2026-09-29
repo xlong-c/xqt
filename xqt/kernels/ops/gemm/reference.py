@@ -7,6 +7,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from xqt.contracts.mxfp import (
+    decode_e8m0_scale,
+    decode_mxfp4_values,
+    decode_mxfp8_values,
+    unpack_mxfp4_codes,
+)
 
 from .contracts import (
     EpilogueSpec,
@@ -139,7 +145,12 @@ def _decode_weight_values(
         if packed_bits != 3:
             raise ValueError("INT3 reference weight requires packed_bits=3 metadata")
         return _as_float32(unpack_int3(qweight.to(torch.uint8), logical_k=padded_k))
-    if spec.weight_dtype in {"fp4", "mxfp4", "nvfp4"}:
+    if spec.weight_dtype == "mxfp4":
+        if qweight.ndim != 2 or qweight.dtype != torch.uint8:
+            raise ValueError("MXFP4 reference weight must be packed uint8 rank-2")
+        codes = unpack_mxfp4_codes(qweight, padded_k=padded_k)
+        return decode_mxfp4_values(codes)
+    if spec.weight_dtype in {"fp4", "nvfp4"}:
         if qweight.ndim != 2 or qweight.dtype != torch.uint8:
             raise ValueError("packed FP4 reference weight must be uint8 rank-2")
         expected_columns = (int(padded_k) + 1) // 2
@@ -153,6 +164,10 @@ def _decode_weight_values(
         codes = torch.stack((low, high), dim=-1).reshape(qweight.shape[0], -1)
         codebook = _FP4_E2M1_CODEBOOK.to(device=qweight.device)
         return codebook[codes.long()][:, :padded_k]
+    if spec.weight_dtype == "mxfp8":
+        if qweight.ndim != 2 or int(qweight.shape[1]) != padded_k:
+            raise ValueError("MXFP8 reference weight must have padded logical K columns")
+        return decode_mxfp8_values(qweight)
     if spec.weight_dtype in {"fp8_e4m3", "fp8_e5m2"}:
         if qweight.ndim != 2 or int(qweight.shape[1]) != padded_k:
             raise ValueError("FP8 reference weight must have padded logical K columns")
@@ -238,6 +253,8 @@ def dequantize_weight_reference(
         return decoded
     if scales is None:
         raise ValueError("quantized weight reference requires scales")
+    if spec.weight_dtype in {"mxfp4", "mxfp8"} and scales.dtype == torch.uint8:
+        scales = decode_e8m0_scale(scales)
     if spec.weight_zero_point and zero_points is None:
         raise ValueError("QuantSpec.weight_zero_point=True requires weight_zero_points")
     expanded_scale = _weight_scale_matrix(

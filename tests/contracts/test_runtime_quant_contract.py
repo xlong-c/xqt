@@ -6,7 +6,12 @@ import pytest
 import torch
 from torch import nn
 
-from xqt.contracts import ModuleQuantContract, QuantizedModel, RuntimeQuantContract
+from xqt.contracts import (
+    KvCacheQuantizationSpec,
+    ModuleQuantContract,
+    QuantizedModel,
+    RuntimeQuantContract,
+)
 from xqt.core.errors import XQTConfigError
 from xqt.compression.quant.types import QuantScheme
 
@@ -43,6 +48,51 @@ def test_runtime_quant_contract_round_trip_dict() -> None:
     assert payload["quant_spec"]["weight_dtype"] == "int4"
     assert payload["required_kernels"] == ["dequant_gemm_int4"]
     assert "hf_quantization_config" not in payload
+
+
+def test_runtime_quant_contract_round_trips_kv_cache_spec() -> None:
+    kv_spec = KvCacheQuantizationSpec.calibrated_int8(qmax=120)
+    contract = RuntimeQuantContract(
+        quant_spec=_w4a16_scheme(),
+        storage_layout="xqt_awq_gptq_int4_v1",
+        required_kernels=(),
+        global_shape=(),
+        local_shape=(),
+        prefill_supported=True,
+        decode_supported=True,
+        kv_cache_dtype="int8",
+        kv_cache_quantization=kv_spec,
+    )
+
+    restored = RuntimeQuantContract.from_dict(contract.to_dict())
+
+    assert restored == contract
+    assert restored.kv_cache_quantization == kv_spec
+    assert restored.kv_cache_dtype == "int8"
+    with pytest.raises(XQTConfigError, match="must match"):
+        RuntimeQuantContract(
+            quant_spec=_w4a16_scheme(),
+            storage_layout="xqt_awq_gptq_int4_v1",
+            required_kernels=(),
+            global_shape=(),
+            local_shape=(),
+            prefill_supported=True,
+            decode_supported=True,
+            kv_cache_dtype="int4",
+            kv_cache_quantization=kv_spec,
+        )
+
+
+def test_kv_cache_quantization_spec_rejects_asymmetric_symmetric_bounds() -> None:
+    with pytest.raises(XQTConfigError, match="qmin=-qmax"):
+        KvCacheQuantizationSpec(
+            dtype="int8",
+            scale_mode="static_calibrated",
+            scale_granularity="per_layer_tensor",
+            observer="minmax",
+            qmin=-126,
+            qmax=127,
+        )
 
 
 def test_runtime_quant_contract_round_trip_preserves_module_contracts() -> None:

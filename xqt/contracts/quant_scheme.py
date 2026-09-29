@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-_WEIGHT_DTYPES = frozenset(
-    {"int4", "int8", "fp4", "nvfp4", "mxfp4", "mxfp8", "fp8_e4m3", "fp8_e5m2"}
+from .precision_format import (
+    PRECISION_FORMATS,
+    PrecisionFormatSpec,
+    resolve_precision_format,
 )
+
 _WEIGHT_GRANULARITIES = frozenset({"per_tensor", "per_channel", "groupwise", "block"})
 _ACTIVATION_MODES = frozenset({"none", "dynamic", "static"})
 
@@ -30,12 +33,19 @@ class QuantScheme:
     sym: bool = True
 
     def __post_init__(self) -> None:
-        if self.weight_dtype not in _WEIGHT_DTYPES:
-            allowed = ", ".join(sorted(_WEIGHT_DTYPES))
+        supported = tuple(
+            name
+            for name in PRECISION_FORMATS.names()
+            if resolve_precision_format(name, allow_none=True).quant_scheme_supported
+        )
+        weight_format = resolve_precision_format(self.weight_dtype)
+        if not weight_format.quant_scheme_supported:
+            allowed = ", ".join(supported)
             raise ValueError(
                 f"QuantScheme.weight_dtype must be one of: {allowed}; "
                 f"got {self.weight_dtype!r}"
             )
+        object.__setattr__(self, "weight_dtype", weight_format.name)
         if self.weight_granularity not in _WEIGHT_GRANULARITIES:
             allowed = ", ".join(sorted(_WEIGHT_GRANULARITIES))
             raise ValueError(
@@ -53,6 +63,13 @@ class QuantScheme:
                 "QuantScheme.group_size must be None unless weight_granularity "
                 "is 'groupwise' or 'block'"
             )
+        scale_format = weight_format.scale
+        if scale_format is not None and scale_format.block_size is not None:
+            if self.weight_granularity != "block" or self.group_size != scale_format.block_size:
+                raise ValueError(
+                    f"QuantScheme {weight_format.name} requires "
+                    f"weight_granularity='block' and group_size={scale_format.block_size}"
+                )
         if self.activation_mode not in _ACTIVATION_MODES:
             allowed = ", ".join(sorted(_ACTIVATION_MODES))
             raise ValueError(
@@ -66,12 +83,14 @@ class QuantScheme:
                     "schemes (activation_dtype is None)"
                 )
         else:
-            if self.activation_dtype not in _WEIGHT_DTYPES:
-                allowed = ", ".join(sorted(_WEIGHT_DTYPES))
+            activation_format = resolve_precision_format(self.activation_dtype)
+            if not activation_format.quant_scheme_supported:
+                allowed = ", ".join(supported)
                 raise ValueError(
                     f"QuantScheme.activation_dtype must be one of: {allowed}; "
                     f"got {self.activation_dtype!r}"
                 )
+            object.__setattr__(self, "activation_dtype", activation_format.name)
             if self.activation_mode == "none":
                 raise ValueError(
                     "QuantScheme.activation_mode must be 'dynamic' or 'static' "
@@ -81,6 +100,16 @@ class QuantScheme:
     @property
     def is_weight_only(self) -> bool:
         return self.activation_dtype is None
+
+    @property
+    def weight_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format(self.weight_dtype)
+
+    @property
+    def activation_format(self) -> PrecisionFormatSpec | None:
+        if self.activation_dtype is None:
+            return None
+        return resolve_precision_format(self.activation_dtype)
 
     def to_dict(self) -> dict[str, Any]:
         return {

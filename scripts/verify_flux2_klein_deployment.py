@@ -39,10 +39,10 @@ from xqt.runtime.deploy_loader import StandaloneDeployLoader
 _SNAPSHOT_BF16 = Path(
     "/root/.cache/huggingface/hub/models--black-forest-labs--FLUX.2-klein-4B/snapshots/5e67da950fce4a097bc150c22958a05716994cea"
 )
-_DEPLOY_DIR = _REPO_ROOT / "research/xqt-gemm/artifacts/deploy_flux2_klein_4b"
-_REPORT_JSON = _REPO_ROOT / "research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-deployment-report.json"
-_REPORT_MD = _REPO_ROOT / "research/xqt-gemm/2026-09-06-flux2-klein-4b-deployment-study.md"
-_FREEZE_JSON = _REPO_ROOT / "research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
+_DEPLOY_DIR = _REPO_ROOT / "third_party/research/xqt-gemm/artifacts/deploy_flux2_klein_4b"
+_REPORT_JSON = _REPO_ROOT / "third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-deployment-report.json"
+_REPORT_MD = _REPO_ROOT / "third_party/research/xqt-gemm/2026-09-06-flux2-klein-4b-deployment-study.md"
+_FREEZE_JSON = _REPO_ROOT / "third_party/research/xqt-gemm/artifacts/2026-09-06-flux2-klein-4b-baseline-freeze.json"
 
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _DTYPE = torch.bfloat16

@@ -16,6 +16,20 @@ from .orthogonal import (
     build_random_orthogonal_matrix,
 )
 from .rotation import RotationAbsorbTransform, preflight_hadamard_kernel
+from .paroquant import (
+    ParoQuantOnlineRotation,
+    ParoQuantTransform,
+    build_pairwise_givens_matrix,
+    compute_closed_form_givens_angles,
+    optimize_givens_angles,
+    pair_channels_by_energy,
+)
+from .freeact import (
+    FreeActDynamicProjection,
+    FreeActTransform,
+    compute_subspace_projection,
+    derive_decoupled_transformations,
+)
 
 from .config import (
     GraphTransformConfig,
@@ -41,6 +55,8 @@ from .patterns import (
 __all__ = [
     "ActivationQuantTransform",
     "DequantGemmTransform",
+    "FreeActDynamicProjection",
+    "FreeActTransform",
     "FusedActivationQuant",
     "FusedDequantGemmLinear",
     "FusedNormQuant",
@@ -48,6 +64,8 @@ __all__ = [
     "GraphTransformConfig",
     "NormQuantTransform",
     "OrthogonalRotationTransform",
+    "ParoQuantOnlineRotation",
+    "ParoQuantTransform",
     "RewriteTransactionReport",
     "RotationAbsorbTransform",
     "SingleTransformConfig",
@@ -57,9 +75,15 @@ __all__ = [
     "apply_graph_transforms",
     "available_graph_transforms",
     "build_graph_transform",
+    "build_pairwise_givens_matrix",
     "build_random_orthogonal_matrix",
     "canonical_transform_name",
+    "compute_closed_form_givens_angles",
+    "compute_subspace_projection",
+    "derive_decoupled_transformations",
     "is_known_graph_transform",
+    "optimize_givens_angles",
+    "pair_channels_by_energy",
     "parse_graph_transform_config",
     "preflight_hadamard_kernel",
     "register_graph_transform",

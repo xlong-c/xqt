@@ -7,7 +7,8 @@ cache or attach a serving engine.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import isfinite
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import torch
@@ -15,6 +16,7 @@ from torch import nn
 
 from xqt.core.types import XQTContext
 from xqt.contracts.model_structure import ModelStructureContract
+from xqt.contracts.kv_cache_quant import KvCacheQuantizationSpec
 from xqt.compression.quant.calibration.scale_artifact import run_calibration_batches
 from xqt.compression.quant.execution.reporting import build_component_quantization_report
 from xqt.compression.quant.types import QuantizationComponentPlan, QuantizationNature, QuantizationReport
@@ -38,10 +40,17 @@ class KvScaleArtifact:
     def __post_init__(self) -> None:
         if not str(self.layer_path).strip() and self.layer_path != "":
             raise ValueError("KvScaleArtifact.layer_path must be a string")
-        if float(self.k_scale) <= 0.0 or float(self.v_scale) <= 0.0:
+        if (
+            not isfinite(float(self.k_scale))
+            or not isfinite(float(self.v_scale))
+            or float(self.k_scale) <= 0.0
+            or float(self.v_scale) <= 0.0
+        ):
             raise ValueError("k_scale and v_scale must be positive")
         if int(self.num_samples) <= 0:
             raise ValueError("num_samples must be positive")
+        if not 0 < int(self.qmax) <= 127:
+            raise ValueError("qmax must lie in [1, 127] for signed INT8")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize with vLLM-aligned field names."""
@@ -55,6 +64,10 @@ class KvScaleArtifact:
             "num_samples": int(self.num_samples),
             "observer": self.observer,
             "qmax": int(self.qmax),
+            "quantization_spec": KvCacheQuantizationSpec.calibrated_int8(
+                observer=self.observer,
+                qmax=self.qmax,
+            ).to_dict(),
         }
 
     def buffer_names(self) -> dict[str, str]:
@@ -87,6 +100,51 @@ def _is_v_proj(name: str) -> bool:
     return any(token in leaf for token in _V_NAME_PATTERNS)
 
 
+def _logical_projection_role(name: str) -> str | None:
+    normalized = str(name).strip().lower().replace("_projection", "")
+    normalized = normalized.replace("_proj", "")
+    if (
+        normalized in {"k", "key"}
+        or "key" in normalized
+        or normalized.startswith("k_")
+    ):
+        return "k"
+    if (
+        normalized in {"v", "value"}
+        or "value" in normalized
+        or normalized.startswith("v_")
+    ):
+        return "v"
+    return None
+
+
+def _merged_kv_slices(
+    model: nn.Module,
+    structure_contract: ModelStructureContract | None,
+) -> dict[tuple[str, str], tuple[int, int]]:
+    if structure_contract is None:
+        return {}
+    named = dict(model.named_modules())
+    slices: dict[tuple[str, str], tuple[int, int]] = {}
+    for merged in structure_contract.merged_projections:
+        module = named.get(merged.module_path)
+        if module is None:
+            continue
+        out_features = getattr(module, "out_features", None)
+        if out_features is None or sum(merged.split_out_features) != int(out_features):
+            raise ValueError(
+                "merged projection split_out_features must sum to module.out_features "
+                f"for {merged.module_path!r}"
+            )
+        offset = 0
+        for part, width in zip(merged.parts, merged.split_out_features):
+            role = _logical_projection_role(part)
+            if role is not None:
+                slices[(merged.module_path, role)] = (offset, offset + int(width))
+            offset += int(width)
+    return slices
+
+
 def discover_kv_projection_modules(
     model: nn.Module,
     *,
@@ -105,9 +163,9 @@ def discover_kv_projection_modules(
 
     if structure_contract is not None:
         for merged in structure_contract.merged_projections:
-            parts_lower = {p.lower() for p in merged.parts}
-            has_k = any("k" in p for p in parts_lower)
-            has_v = any("v" in p for p in parts_lower)
+            parts_roles = {_logical_projection_role(part) for part in merged.parts}
+            has_k = "k" in parts_roles
+            has_v = "v" in parts_roles
             if has_k and has_v and merged.module_path in named:
                 if module_names is None or merged.module_path in module_names:
                     parent = _parent_path(merged.module_path)
@@ -167,8 +225,10 @@ def calibrate_kv_scales(
             "calibrate_kv_scales currently supports observer='minmax' only; "
             f"got {observer!r}"
         )
-    if int(qmax) <= 0:
-        raise ValueError("qmax must be positive")
+    if not 0 < int(qmax) <= 127:
+        raise ValueError("qmax must lie in [1, 127] for signed INT8")
+    if not isfinite(float(eps)) or float(eps) <= 0.0:
+        raise ValueError("eps must be a finite positive number")
 
     layers = discover_kv_projection_modules(
         model,
@@ -178,31 +238,38 @@ def calibrate_kv_scales(
     if not layers:
         return {}
 
-    hook_targets: list[tuple[str, str, bool, str]] = []
+    modules = dict(model.named_modules())
+    merged_slices = _merged_kv_slices(model, structure_contract)
+    hook_targets: list[tuple[str, str, bool, tuple[int, int] | None]] = []
     for layer_path, roles in layers.items():
         fused_qkv = "fused_qkv" in roles
         for role in ("k", "v"):
+            projection_slice = merged_slices.get((roles[role], role))
+            if fused_qkv and projection_slice is None:
+                raise ValueError(
+                    "fused QKV calibration requires exact split_out_features in "
+                    "ModelStructureContract; equal-width Q/K/V is not assumed"
+                )
             hook_targets.append(
-                (roles[role], f"{layer_path}|{role}", fused_qkv, role)
+                (roles[role], f"{layer_path}|{role}", fused_qkv, projection_slice)
             )
 
-    max_abs: dict[str, float] = {
-        stat_key: 0.0 for _module_path, stat_key, _fused, _role in hook_targets
+    max_abs: dict[str, torch.Tensor | None] = {
+        stat_key: None for _module_path, stat_key, _fused, _slice in hook_targets
     }
     sample_counts: dict[str, int] = {
-        stat_key: 0 for _module_path, stat_key, _fused, _role in hook_targets
+        stat_key: 0 for _module_path, stat_key, _fused, _slice in hook_targets
     }
-    modules = dict(model.named_modules())
     handles: list[Any] = []
 
     try:
-        for module_path, key, fused, role in hook_targets:
+        for module_path, key, fused, projection_slice in hook_targets:
             module = modules[module_path]
 
             def make_hook(
                 stat_key: str,
                 fused: bool,
-                role: str,
+                projection_slice: tuple[int, int] | None,
             ) -> Callable[[nn.Module, tuple[Any, ...], Any], None]:
                 def hook(
                     _module: nn.Module,
@@ -214,25 +281,27 @@ def calibrate_kv_scales(
                         value = value[0] if value else value
                     if not isinstance(value, torch.Tensor):
                         return
-                    tensor = value.detach().to(dtype=torch.float32, device="cpu")
-                    if fused and tensor.ndim >= 1 and tensor.shape[-1] % 3 == 0:
-                        third = int(tensor.shape[-1]) // 3
-                        if role == "k":
-                            tensor = tensor[..., third : 2 * third]
-                        else:
-                            tensor = tensor[..., 2 * third :]
+                    tensor = value.detach()
+                    if fused and projection_slice is not None:
+                        start, end = projection_slice
+                        tensor = tensor[..., start:end]
+                    tensor = tensor.to(dtype=torch.float32)
                     flat = tensor.reshape(-1)
                     if flat.numel() == 0:
                         return
-                    current = float(flat.abs().amax().item())
-                    if current > max_abs[stat_key]:
-                        max_abs[stat_key] = current
+                    current = flat.abs().amax()
+                    previous = max_abs[stat_key]
+                    max_abs[stat_key] = (
+                        current if previous is None else torch.maximum(previous, current)
+                    )
                     sample_counts[stat_key] += int(flat.numel())
 
                 return hook
 
             handles.append(
-                module.register_forward_hook(make_hook(key, fused, role))
+                module.register_forward_hook(
+                    make_hook(key, fused, projection_slice)
+                )
             )
 
         batch_count = run_calibration_batches(
@@ -251,12 +320,19 @@ def calibrate_kv_scales(
     for layer_path, roles in layers.items():
         k_key = f"{layer_path}|k"
         v_key = f"{layer_path}|v"
-        if sample_counts.get(k_key, 0) <= 0 or sample_counts.get(v_key, 0) <= 0:
+        k_max = max_abs.get(k_key)
+        v_max = max_abs.get(v_key)
+        if (
+            sample_counts.get(k_key, 0) <= 0
+            or sample_counts.get(v_key, 0) <= 0
+            or k_max is None
+            or v_max is None
+        ):
             continue
         artifacts[layer_path] = KvScaleArtifact(
             layer_path=layer_path,
-            k_scale=_symmetric_scale(max_abs[k_key], qmax=int(qmax), eps=float(eps)),
-            v_scale=_symmetric_scale(max_abs[v_key], qmax=int(qmax), eps=float(eps)),
+            k_scale=_symmetric_scale(float(k_max.item()), qmax=int(qmax), eps=float(eps)),
+            v_scale=_symmetric_scale(float(v_max.item()), qmax=int(qmax), eps=float(eps)),
             num_samples=min(sample_counts[k_key], sample_counts[v_key]),
             observer=observer,
             qmax=int(qmax),
@@ -303,15 +379,92 @@ def kv_scales_to_compute_metadata(
 ) -> dict[str, Any]:
     """Build ``kv_cache_quant`` metadata for ComputeConfig / quant pair."""
 
+    if not artifacts:
+        raise ValueError("kv_scales_to_compute_metadata requires at least one layer")
+    specs = {
+        (artifact.observer, int(artifact.qmax)) for artifact in artifacts.values()
+    }
+    if len(specs) != 1:
+        raise ValueError("KV scale artifacts must share observer and qmax")
+    observer, qmax = next(iter(specs))
+    spec = KvCacheQuantizationSpec.calibrated_int8(
+        observer=observer,
+        qmax=qmax,
+    )
     return {
         "kv_cache_quant": {
+            "schema_version": 1,
             "mode": "per_tensor_scale",
             "dtype": "int8",
+            "spec": spec.to_dict(),
             "field_convention": "vllm.attn.k_scale",
             "layers": {
                 path: artifact.to_dict() for path, artifact in artifacts.items()
             },
         }
+    }
+
+
+def evaluate_kv_quantization(
+    reference: torch.Tensor,
+    candidate: torch.Tensor,
+    *,
+    cosine_threshold: float = 0.99,
+    max_abs_threshold: float | None = None,
+    relative_l2_threshold: float | None = None,
+) -> dict[str, Any]:
+    """Measure tensor error against an unquantized attention reference."""
+
+    ref = reference.detach().to(dtype=torch.float32).reshape(-1)
+    cand = candidate.detach().to(device=ref.device, dtype=torch.float32).reshape(-1)
+    if ref.numel() != cand.numel():
+        raise ValueError("reference and candidate must have the same number of elements")
+    if ref.numel() == 0:
+        return {
+            "numel": 0,
+            "cosine": 1.0,
+            "mean_abs": 0.0,
+            "rmse": 0.0,
+            "max_abs": 0.0,
+            "relative_l2": 0.0,
+            "cosine_threshold": float(cosine_threshold),
+            "max_abs_threshold": max_abs_threshold,
+            "relative_l2_threshold": relative_l2_threshold,
+            "passed": True,
+        }
+    error = cand - ref
+    ref_norm = float(ref.norm().item())
+    cand_norm = float(cand.norm().item())
+    if ref_norm <= torch.finfo(torch.float32).eps and cand_norm <= torch.finfo(torch.float32).eps:
+        cos = 1.0
+    else:
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                ref.unsqueeze(0),
+                cand.unsqueeze(0),
+                dim=1,
+            ).item()
+        )
+    mean_abs = float(error.abs().mean().item())
+    rmse = float(error.square().mean().sqrt().item())
+    max_abs = float(error.abs().amax().item())
+    relative_l2 = float(error.norm().item() / max(ref_norm, torch.finfo(torch.float32).eps))
+    passed = cos >= float(cosine_threshold)
+    if max_abs_threshold is not None:
+        passed = passed and max_abs <= float(max_abs_threshold)
+    if relative_l2_threshold is not None:
+        passed = passed and relative_l2 <= float(relative_l2_threshold)
+    return {
+        "numel": int(ref.numel()),
+        "cosine": cos,
+        "mean_abs": mean_abs,
+        "rmse": rmse,
+        "max_abs": max_abs,
+        "relative_l2": relative_l2,
+        "cosine_threshold": float(cosine_threshold),
+        "max_abs_threshold": max_abs_threshold,
+        "relative_l2_threshold": relative_l2_threshold,
+        "passed": passed,
     }
 
 
@@ -321,26 +474,15 @@ def evaluate_kv_scale_cosine(
     *,
     threshold: float = 0.99,
 ) -> dict[str, Any]:
-    """Offline cos-similarity gate vs FP baseline attention outputs."""
+    """Compatibility wrapper for the former cosine-only evaluator."""
 
-    ref = reference.detach().to(dtype=torch.float32).reshape(-1)
-    cand = candidate.detach().to(dtype=torch.float32).reshape(-1)
-    if ref.numel() != cand.numel():
-        raise ValueError("reference and candidate must have the same number of elements")
-    if ref.numel() == 0:
-        return {"cosine": 1.0, "threshold": threshold, "passed": True}
-    cos = float(
-        torch.nn.functional.cosine_similarity(
-            ref.unsqueeze(0),
-            cand.unsqueeze(0),
-            dim=1,
-        ).item()
+    result = evaluate_kv_quantization(
+        reference,
+        candidate,
+        cosine_threshold=threshold,
     )
-    return {
-        "cosine": cos,
-        "threshold": float(threshold),
-        "passed": cos >= float(threshold),
-    }
+    result["threshold"] = float(threshold)
+    return result
 
 
 def execute_kv_scale_component(
@@ -375,12 +517,25 @@ def execute_kv_scale_component(
 
     qmax = int(component.policy.get("qmax", 127))
     eps = float(component.policy.get("eps", 1e-6))
+    structure_contract = context.structure_contract
+    if structure_contract is not None and component.target_path:
+        prefix = f"{component.target_path}."
+        local_merged = tuple(
+            replace(item, module_path=item.module_path[len(prefix) :])
+            for item in structure_contract.merged_projections
+            if item.module_path.startswith(prefix)
+        )
+        structure_contract = replace(
+            structure_contract,
+            merged_projections=local_merged,
+        )
     artifacts = calibrate_kv_scales(
         target,
         batches,
         qmax=qmax,
         eps=eps,
         observer=str(component.policy.get("observer", "minmax")),
+        structure_contract=structure_contract,
     )
     attached = attach_kv_scale_buffers(target, artifacts)
     updated = replace_component_model(root_model, component.target_path, target)
@@ -416,6 +571,7 @@ __all__ = [
     "attach_kv_scale_buffers",
     "calibrate_kv_scales",
     "discover_kv_projection_modules",
+    "evaluate_kv_quantization",
     "evaluate_kv_scale_cosine",
     "execute_kv_scale_component",
     "kv_scales_to_compute_metadata",

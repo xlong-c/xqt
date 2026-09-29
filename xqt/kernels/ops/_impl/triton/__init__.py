@@ -7,6 +7,7 @@ from .attention import (
     fused_attention_forward_triton,
     resolve_triton_attention_schedule,
 )
+from .hyquant_kernels import hyquant_decode_attention_triton
 
 from .pointwise import (
     TRITON_KERNEL_METADATA,
@@ -129,4 +130,5 @@ __all__ = [
     "scaled_nvfp4_quant_reference",
     "scaled_nvfp4_quant_triton",
     "unpack_mxfp",
+    "hyquant_decode_attention_triton",
 ]

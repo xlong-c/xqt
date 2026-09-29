@@ -37,6 +37,15 @@ _EXPECTED_TENSORS = 62
 _EXPECTED_PARAMS = 323_776_001
 
 
+@pytest.mark.parametrize("flag", ["causal_draft", "residual_rnn_head"])
+def test_standard_loader_rejects_different_draft_semantics(tmp_path: Path, flag: str) -> None:
+    from xqt.core.errors import XQTBackendError
+
+    (tmp_path / "config.json").write_text(json.dumps({flag: True}))
+    with pytest.raises(XQTBackendError, match="requires its causal/recurrent"):
+        DSparkDraftModel.from_pretrained(tmp_path, device="cpu")
+
+
 def _require_checkpoint() -> Path:
     if not (_CHECKPOINT / "model.safetensors").exists():
         pytest.skip(f"official DSpark checkpoint not present at {_CHECKPOINT}")

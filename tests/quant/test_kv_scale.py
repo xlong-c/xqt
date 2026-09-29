@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 
@@ -16,6 +17,11 @@ from xqt.compression.quant.quantizers.kv_scale import (
     kv_scales_to_compute_metadata,
 )
 from xqt.compression.quant.types import QuantizationComponentPlan
+from xqt.contracts.model_structure import (
+    ComponentSpec,
+    MergedProjectionSpec,
+    ModelStructureContract,
+)
 from xqt.contracts.quant_pair import write_quant_pair
 
 
@@ -82,18 +88,61 @@ def test_discover_and_calibrate_kv_scales() -> None:
 
 def test_fused_qkv_calibration_observes_k_and_v_thirds() -> None:
     model = _ToyFusedAttentionBlock().eval()
+    structure = ModelStructureContract(
+        family="transformer",
+        components=(ComponentSpec(role="attention", paths=("qkv",)),),
+        merged_projections=(
+            MergedProjectionSpec(
+                module_path="qkv",
+                parts=("q", "k", "v"),
+                split_out_features=(4, 4, 4),
+            ),
+        ),
+    )
     layers = discover_kv_projection_modules(model)
     assert layers == {
         "": {"k": "qkv", "v": "qkv", "fused_qkv": "qkv"}
     }
 
     inputs = torch.ones(1, 2, 4)
-    artifacts = calibrate_kv_scales(model, [inputs], qmax=127)
+    artifacts = calibrate_kv_scales(
+        model, [inputs], qmax=127, structure_contract=structure
+    )
 
     artifact = artifacts[""]
     assert artifact.k_scale == 2.0 / 127.0
     assert artifact.v_scale == 3.0 / 127.0
     assert artifact.num_samples == 8
+
+
+def test_fused_gqa_calibration_uses_declared_unequal_splits() -> None:
+    model = _ToyFusedAttentionBlock().eval()
+    with torch.no_grad():
+        model.qkv.weight[:8].fill_(0.25)
+        model.qkv.weight[8:10].fill_(0.5)
+        model.qkv.weight[10:12].fill_(0.75)
+    structure = ModelStructureContract(
+        family="transformer",
+        components=(ComponentSpec(role="attention", paths=("qkv",)),),
+        merged_projections=(
+            MergedProjectionSpec(
+                module_path="qkv",
+                parts=("q", "k", "v"),
+                split_out_features=(8, 2, 2),
+            ),
+        ),
+    )
+    inputs = torch.ones(1, 2, 4)
+
+    with pytest.raises(ValueError, match="exact split_out_features"):
+        calibrate_kv_scales(model, [inputs])
+
+    artifact = calibrate_kv_scales(
+        model, [inputs], structure_contract=structure
+    )[""]
+    assert artifact.k_scale == 2.0 / 127.0
+    assert artifact.v_scale == 3.0 / 127.0
+    assert artifact.num_samples == 4
 
 
 def test_attach_buffers_and_quant_pair_lineage(tmp_path) -> None:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any, Mapping
 
 import torch
@@ -36,6 +37,7 @@ from xqt.contracts.runtime_quant import (
     RUNTIME_QUANT_CONTRACT_KEY,
     RuntimeQuantContract,
 )
+from xqt.contracts.kv_cache_quant import KvCacheQuantizationSpec
 from xqt.core.errors import XQTBackendError, XQTConfigError
 from xqt.kernels.jit.utils.arch import target_arch_mismatch
 
@@ -50,9 +52,10 @@ class KvCacheMetadata:
     cache_block_size: int | None = None
     hit_rate: float | None = None
     notes: tuple[str, ...] = ()
+    quantization_spec: KvCacheQuantizationSpec | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "dtype": self.dtype,
             "mode": self.mode,
             "layer_scales": [
@@ -67,6 +70,9 @@ class KvCacheMetadata:
             "hit_rate": self.hit_rate,
             "notes": list(self.notes),
         }
+        if self.quantization_spec is not None:
+            payload["quantization_spec"] = self.quantization_spec.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> KvCacheMetadata:
@@ -75,7 +81,6 @@ class KvCacheMetadata:
                 "KvCacheMetadata.from_dict expects a mapping; "
                 f"got {type(payload).__name__}"
             )
-        dtype = str(payload.get("dtype", "int8")).strip().lower()
         mode = str(payload.get("mode", "per_tensor_scale")).strip().lower()
         scales: list[tuple[str, float, float]] = []
         raw_scales = payload.get("layer_scales", ())
@@ -101,6 +106,24 @@ class KvCacheMetadata:
         raw_notes = payload.get("notes", ())
         if not isinstance(raw_notes, (list, tuple)):
             raise XQTConfigError("KvCacheMetadata.notes must be a sequence")
+        raw_spec = payload.get("quantization_spec")
+        if raw_spec is not None and not isinstance(raw_spec, Mapping):
+            raise XQTConfigError("KvCacheMetadata.quantization_spec must be a mapping")
+        quantization_spec = (
+            None
+            if raw_spec is None
+            else KvCacheQuantizationSpec.from_dict(raw_spec)
+        )
+        dtype = str(
+            payload.get(
+                "dtype",
+                quantization_spec.dtype if quantization_spec is not None else "int8",
+            )
+        ).strip().lower()
+        if quantization_spec is not None and dtype != quantization_spec.dtype:
+            raise XQTConfigError(
+                "KvCacheMetadata dtype does not match its quantization spec"
+            )
         return cls(
             dtype=dtype,
             mode=mode,
@@ -110,6 +133,7 @@ class KvCacheMetadata:
             ),
             hit_rate=None if raw_hit_rate is None else float(raw_hit_rate),
             notes=tuple(str(item) for item in raw_notes),
+            quantization_spec=quantization_spec,
         )
 
     @classmethod
@@ -133,6 +157,7 @@ class KvCacheMetadata:
         else:
             layer_source = artifacts
         scales: list[tuple[str, float, float]] = []
+        layer_specs: list[KvCacheQuantizationSpec] = []
         for layer_path, raw_artifact in layer_source.items():
             if not isinstance(raw_artifact, Mapping):
                 continue
@@ -144,15 +169,82 @@ class KvCacheMetadata:
             )
             if k_scale is None or v_scale is None:
                 continue
+            k_value = float(k_scale)
+            v_value = float(v_scale)
+            if (
+                not isfinite(k_value)
+                or not isfinite(v_value)
+                or k_value <= 0.0
+                or v_value <= 0.0
+            ):
+                raise XQTConfigError(
+                    f"KV-cache layer {layer_path!r} scales must be finite and positive"
+                )
             scales.append(
-                (str(layer_path), float(k_scale), float(v_scale))
+                (str(layer_path), k_value, v_value)
             )
+            layer_spec = raw_artifact.get("quantization_spec")
+            if layer_spec is not None:
+                if not isinstance(layer_spec, Mapping):
+                    raise XQTConfigError(
+                        f"KV-cache layer {layer_path!r} quantization_spec must be a mapping"
+                    )
+                parsed_layer_spec = KvCacheQuantizationSpec.from_dict(layer_spec)
+                raw_qmax = raw_artifact.get("qmax")
+                raw_observer = raw_artifact.get("observer")
+                if raw_qmax is not None and int(raw_qmax) != parsed_layer_spec.qmax:
+                    raise XQTConfigError(
+                        f"KV-cache layer {layer_path!r} qmax does not match its spec"
+                    )
+                if (
+                    raw_observer is not None
+                    and str(raw_observer).strip().lower() != parsed_layer_spec.observer
+                ):
+                    raise XQTConfigError(
+                        f"KV-cache layer {layer_path!r} observer does not match its spec"
+                    )
+                layer_specs.append(parsed_layer_spec)
         if not scales:
             raise XQTConfigError(
                 "KvCacheMetadata.from_artifacts found no k_scale/v_scale layers"
             )
+        raw_spec = artifacts.get("spec", artifacts.get("quantization_spec"))
+        if raw_spec is None:
+            raw_spec = next(
+                (
+                    item.get("quantization_spec")
+                    for item in layer_source.values()
+                    if isinstance(item, Mapping)
+                    and isinstance(item.get("quantization_spec"), Mapping)
+                ),
+                None,
+            )
+        if raw_spec is not None and not isinstance(raw_spec, Mapping):
+            raise XQTConfigError("KV-cache artifact spec must be a mapping")
+        quantization_spec = (
+            None
+            if raw_spec is None
+            else KvCacheQuantizationSpec.from_dict(raw_spec)
+        )
+        if layer_specs:
+            if any(item != layer_specs[0] for item in layer_specs[1:]):
+                raise XQTConfigError("KV-cache layers must share one quantization spec")
+            if quantization_spec is not None and quantization_spec != layer_specs[0]:
+                raise XQTConfigError(
+                    "top-level KV-cache quantization spec does not match layer specs"
+                )
+            quantization_spec = quantization_spec or layer_specs[0]
+        artifact_dtype = str(
+            dtype or artifacts.get("dtype") or (
+                quantization_spec.dtype if quantization_spec is not None else "int8"
+            )
+        ).strip().lower()
+        if quantization_spec is not None and artifact_dtype != quantization_spec.dtype:
+            raise XQTConfigError(
+                "KV-cache artifact dtype does not match its quantization spec"
+            )
         return cls(
-            dtype=str(dtype or artifacts.get("dtype", "int8")).strip().lower(),
+            dtype=artifact_dtype,
             mode=str(
                 mode or artifacts.get("mode", "per_tensor_scale")
             ).strip().lower(),
@@ -160,6 +252,7 @@ class KvCacheMetadata:
             notes=(
                 "model-side metadata only; no cache storage or management",
             ),
+            quantization_spec=quantization_spec,
         )
 
     def scales_for(self, layer_path: str) -> tuple[float, float] | None:
@@ -206,10 +299,15 @@ class KvScaleAttention(nn.Module):
             raise ValueError("head_dim must be positive")
         if head_dim is None and dim % heads != 0:
             raise ValueError("dim must be divisible by heads when head_dim is omitted")
-        if float(k_scale) <= 0.0 or float(v_scale) <= 0.0:
+        if (
+            not isfinite(float(k_scale))
+            or not isfinite(float(v_scale))
+            or float(k_scale) <= 0.0
+            or float(v_scale) <= 0.0
+        ):
             raise ValueError("k_scale and v_scale must be positive")
-        if int(qmax) <= 0:
-            raise ValueError("qmax must be positive")
+        if not 0 < int(qmax) <= 127:
+            raise ValueError("qmax must lie in [1, 127] for signed INT8")
         normalized_kernel = str(preferred_kernel).strip().lower()
         if normalized_kernel not in {"reference", "auto", "tilelang"}:
             raise ValueError(
@@ -237,6 +335,10 @@ class KvScaleAttention(nn.Module):
         self.inner_dim = self.heads * self.head_dim
         self.qmax = int(qmax)
         self.kv_cache_dtype = str(dtype).strip().lower()
+        if self.kv_cache_dtype != "int8":
+            raise XQTConfigError(
+                "KvScaleAttention currently supports only int8 KV quantization"
+            )
         self.causal = bool(causal)
         self.dropout_p = float(dropout)
         self.layer_path = str(layer_path)
@@ -338,6 +440,21 @@ class KvScaleAttention(nn.Module):
                     f"entity dtype={self.kv_cache_dtype}",
                 ),
             )
+        if report.ok and contract is not None:
+            spec = contract.kv_cache_quantization
+            if spec is not None:
+                expected = KvCacheQuantizationSpec.calibrated_int8(qmax=self.qmax)
+                if spec != expected:
+                    return ContractConsumeReport(
+                        ok=False,
+                        contract=contract,
+                        errors=("kv_cache_quantization_mismatch",),
+                        notes=report.notes
+                        + (
+                            "KvScaleAttention expects static per-layer INT8 minmax "
+                            "scales with no transform",
+                        ),
+                    )
         return report
 
     def _reshape(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -755,6 +872,9 @@ class KvScaleAttention(nn.Module):
                 "model-side metadata only; no cache storage or management",
                 fused_note,
             ),
+            quantization_spec=KvCacheQuantizationSpec.calibrated_int8(
+                qmax=self.qmax
+            ),
         )
 
     def report(self) -> dict[str, Any]:
@@ -822,6 +942,19 @@ class KvScaleAttention(nn.Module):
         """Build one layer entity from canonical KV quant metadata."""
 
         metadata = KvCacheMetadata.from_artifacts(artifacts)
+        if metadata.quantization_spec is not None:
+            if metadata.quantization_spec.scale_mode != "static_calibrated":
+                raise XQTConfigError(
+                    "KvScaleAttention requires static calibrated KV scales"
+                )
+            if metadata.quantization_spec.dtype != "int8":
+                raise XQTConfigError("KvScaleAttention requires INT8 KV scales")
+            artifact_qmax = metadata.quantization_spec.qmax
+            if "qmax" in kwargs and int(kwargs["qmax"]) != artifact_qmax:
+                raise XQTConfigError(
+                    "requested qmax does not match the KV-cache artifact spec"
+                )
+            kwargs.setdefault("qmax", artifact_qmax)
         scales = metadata.scales_for(layer_path)
         if scales is None:
             if metadata.layer_scales:

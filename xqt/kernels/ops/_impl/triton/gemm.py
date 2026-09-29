@@ -67,6 +67,7 @@ def _dequant_int4_weight_kernel(
     has_zero: tl.constexpr,
     group_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    is_biased: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -84,7 +85,124 @@ def _dequant_int4_weight_kernel(
     low = packed & 0x0F
     high = (packed >> 4) & 0x0F
     nibble = tl.where((col & 1) == 0, low, high)
-    signed = tl.where(nibble > 7, nibble - 16, nibble).to(tl.float32)
+    signed = tl.where(is_biased, nibble - 8, tl.where(nibble > 7, nibble - 16, nibble)).to(tl.float32)
+
+    group = col // group_size
+    scale = tl.load(
+        scale_ptr + row * stride_scale_row + group * stride_scale_group,
+        mask=mask,
+        other=1.0,
+    ).to(tl.float32)
+    value = signed * scale
+    if has_zero:
+        zero = tl.load(
+            zero_ptr + row * stride_zero_row + group * stride_zero_group,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        value = value - zero
+    tl.store(
+        out_ptr + row * stride_out_row + col * stride_out_col,
+        value.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _dequant_int2_weight_kernel(
+    packed_ptr,
+    scale_ptr,
+    zero_ptr,
+    out_ptr,
+    rows,
+    cols,
+    stride_packed_row,
+    stride_scale_row,
+    stride_scale_group,
+    stride_zero_row,
+    stride_zero_group,
+    stride_out_row,
+    stride_out_col,
+    has_zero: tl.constexpr,
+    group_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    total = rows * cols
+    mask = offsets < total
+    row = offsets // cols
+    col = offsets % cols
+
+    packed_col = col // 4
+    packed = tl.load(
+        packed_ptr + row * stride_packed_row + packed_col,
+        mask=mask,
+        other=0,
+    ).to(tl.int32)
+    shift = (col % 4) * 2
+    code = (packed >> shift) & 0x03
+    signed = (code - 2).to(tl.float32)
+
+    group = col // group_size
+    scale = tl.load(
+        scale_ptr + row * stride_scale_row + group * stride_scale_group,
+        mask=mask,
+        other=1.0,
+    ).to(tl.float32)
+    value = signed * scale
+    if has_zero:
+        zero = tl.load(
+            zero_ptr + row * stride_zero_row + group * stride_zero_group,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        value = value - zero
+    tl.store(
+        out_ptr + row * stride_out_row + col * stride_out_col,
+        value.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _dequant_int3_weight_kernel(
+    packed_ptr,
+    scale_ptr,
+    zero_ptr,
+    out_ptr,
+    rows,
+    cols,
+    stride_packed_row,
+    stride_scale_row,
+    stride_scale_group,
+    stride_zero_row,
+    stride_zero_group,
+    stride_out_row,
+    stride_out_col,
+    has_zero: tl.constexpr,
+    group_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    total = rows * cols
+    mask = offsets < total
+    row = offsets // cols
+    col = offsets % cols
+
+    # 8 items per 3 bytes
+    group8 = col // 8
+    k = col % 8
+    base_byte = group8 * 3
+
+    b0 = tl.load(packed_ptr + row * stride_packed_row + base_byte, mask=mask, other=0).to(tl.int32)
+    b1 = tl.load(packed_ptr + row * stride_packed_row + base_byte + 1, mask=mask, other=0).to(tl.int32)
+    b2 = tl.load(packed_ptr + row * stride_packed_row + base_byte + 2, mask=mask, other=0).to(tl.int32)
+
+    word24 = b0 | (b1 << 8) | (b2 << 16)
+    code = (word24 >> (k * 3)) & 0x07
+    signed = (code - 4).to(tl.float32)
 
     group = col // group_size
     scale = tl.load(
@@ -153,6 +271,132 @@ def _dequant_nvfp4_weight_kernel(
         value.to(out_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+@triton.jit
+def _gemv_int2_fused_kernel(
+    x_ptr,
+    w_packed_ptr,
+    scales_ptr,
+    out_ptr,
+    N,
+    K,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fused on-the-fly register INT2 GEMV for M=1 decode (zero global memory roundtrip)."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+    PACK_FACTOR: tl.constexpr = 4
+    BLOCK_K_PACKED: tl.constexpr = BLOCK_K // 4
+    K_PACKED = K // 4
+    NUM_GROUPS = K // GROUP_SIZE
+
+    for k_start in range(0, K, BLOCK_K):
+        k_packed_start = k_start // 4
+        offs_kp = k_packed_start + tl.arange(0, BLOCK_K_PACKED)
+
+        offs_k_base = k_start + tl.arange(0, BLOCK_K_PACKED) * 4
+        x0 = tl.load(x_ptr + offs_k_base + 0).to(tl.float32)
+        x1 = tl.load(x_ptr + offs_k_base + 1).to(tl.float32)
+        x2 = tl.load(x_ptr + offs_k_base + 2).to(tl.float32)
+        x3 = tl.load(x_ptr + offs_k_base + 3).to(tl.float32)
+
+        w_ptrs = w_packed_ptr + offs_n[:, None] * K_PACKED + offs_kp[None, :]
+        packed_bytes = tl.load(w_ptrs, mask=mask_n[:, None], other=0)
+
+        c0 = (packed_bytes & 0x03).to(tl.int32) - 2
+        c1 = ((packed_bytes >> 2) & 0x03).to(tl.int32) - 2
+        c2 = ((packed_bytes >> 4) & 0x03).to(tl.int32) - 2
+        c3 = ((packed_bytes >> 6) & 0x03).to(tl.int32) - 2
+
+        dot = (
+            tl.sum(c0.to(tl.float32) * x0[None, :], axis=1)
+            + tl.sum(c1.to(tl.float32) * x1[None, :], axis=1)
+            + tl.sum(c2.to(tl.float32) * x2[None, :], axis=1)
+            + tl.sum(c3.to(tl.float32) * x3[None, :], axis=1)
+        )
+
+        group_id = k_start // GROUP_SIZE
+        scale = tl.load(scales_ptr + offs_n * NUM_GROUPS + group_id, mask=mask_n, other=1.0).to(tl.float32)
+        acc += dot * scale
+
+    tl.store(out_ptr + offs_n, acc.to(tl.float16), mask=mask_n)
+
+
+@triton.jit
+def _gemv_int3_fused_kernel(
+    x_ptr,
+    w_packed_ptr,
+    scales_ptr,
+    out_ptr,
+    N,
+    K,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fused on-the-fly register INT3 GEMV for M=1 decode (zero global memory roundtrip)."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+
+    NUM_GROUPS = K // GROUP_SIZE
+    BLOCK_K_GROUPS: tl.constexpr = BLOCK_K // 8
+    ROW_BYTES = (K // 8) * 3
+
+    for k_start in range(0, K, BLOCK_K):
+        offs_k_base = k_start + tl.arange(0, BLOCK_K_GROUPS) * 8
+        x0 = tl.load(x_ptr + offs_k_base + 0).to(tl.float32)
+        x1 = tl.load(x_ptr + offs_k_base + 1).to(tl.float32)
+        x2 = tl.load(x_ptr + offs_k_base + 2).to(tl.float32)
+        x3 = tl.load(x_ptr + offs_k_base + 3).to(tl.float32)
+        x4 = tl.load(x_ptr + offs_k_base + 4).to(tl.float32)
+        x5 = tl.load(x_ptr + offs_k_base + 5).to(tl.float32)
+        x6 = tl.load(x_ptr + offs_k_base + 6).to(tl.float32)
+        x7 = tl.load(x_ptr + offs_k_base + 7).to(tl.float32)
+
+        byte_base = (k_start // 8) * 3 + tl.arange(0, BLOCK_K_GROUPS) * 3
+        b0_ptrs = w_packed_ptr + offs_n[:, None] * ROW_BYTES + byte_base[None, :] + 0
+        b1_ptrs = w_packed_ptr + offs_n[:, None] * ROW_BYTES + byte_base[None, :] + 1
+        b2_ptrs = w_packed_ptr + offs_n[:, None] * ROW_BYTES + byte_base[None, :] + 2
+
+        b0 = tl.load(b0_ptrs, mask=mask_n[:, None], other=0).to(tl.int32)
+        b1 = tl.load(b1_ptrs, mask=mask_n[:, None], other=0).to(tl.int32)
+        b2 = tl.load(b2_ptrs, mask=mask_n[:, None], other=0).to(tl.int32)
+
+        c0 = (b0 & 0x07) - 4
+        c1 = ((b0 >> 3) & 0x07) - 4
+        c2 = (((b0 >> 6) & 0x03) | ((b1 & 0x01) << 2)) - 4
+        c3 = ((b1 >> 1) & 0x07) - 4
+        c4 = ((b1 >> 4) & 0x07) - 4
+        c5 = (((b1 >> 7) & 0x01) | ((b2 & 0x03) << 1)) - 4
+        c6 = ((b2 >> 2) & 0x07) - 4
+        c7 = ((b2 >> 5) & 0x07) - 4
+
+        dot = (
+            tl.sum(c0.to(tl.float32) * x0[None, :], axis=1)
+            + tl.sum(c1.to(tl.float32) * x1[None, :], axis=1)
+            + tl.sum(c2.to(tl.float32) * x2[None, :], axis=1)
+            + tl.sum(c3.to(tl.float32) * x3[None, :], axis=1)
+            + tl.sum(c4.to(tl.float32) * x4[None, :], axis=1)
+            + tl.sum(c5.to(tl.float32) * x5[None, :], axis=1)
+            + tl.sum(c6.to(tl.float32) * x6[None, :], axis=1)
+            + tl.sum(c7.to(tl.float32) * x7[None, :], axis=1)
+        )
+
+        group_id = k_start // GROUP_SIZE
+        scale = tl.load(scales_ptr + offs_n * NUM_GROUPS + group_id, mask=mask_n, other=1.0).to(tl.float32)
+        acc += dot * scale
+
+    tl.store(out_ptr + offs_n, acc.to(tl.float16), mask=mask_n)
 
 
 # ============================================================================
@@ -322,6 +566,7 @@ def dequantize_int4_weight_triton(
     cols: int,
     b_zero: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float16,
+    is_biased: bool = False,
 ) -> torch.Tensor:
     """Decode packed INT4 weights into a dense CUDA tensor using Triton."""
 
@@ -348,6 +593,115 @@ def dequantize_int4_weight_triton(
     total = rows * int(cols)
     grid = lambda meta: (triton.cdiv(total, meta["BLOCK_SIZE"]),)
     _dequant_int4_weight_kernel[grid](
+        b_packed,
+        scale.to(device=b_packed.device),
+        zero if zero is not None else b_packed,
+        output,
+        rows,
+        int(cols),
+        b_packed.stride(0),
+        scale.stride(0),
+        scale.stride(1),
+        0 if zero is None else zero.stride(0),
+        0 if zero is None else zero.stride(1),
+        output.stride(0),
+        output.stride(1),
+        has_zero=zero is not None,
+        group_size=int(group_size),
+        BLOCK_SIZE=256,
+        num_warps=4,
+        is_biased=bool(is_biased),
+    )
+    return output
+
+
+def dequantize_int2_weight_triton(
+    b_packed: torch.Tensor,
+    b_scale: torch.Tensor,
+    *,
+    group_size: int,
+    cols: int,
+    b_zero: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Decode packed INT2 weights into a dense CUDA tensor using Triton."""
+    _require_triton()
+    _require_cuda_tensors(b_packed)
+    scale = b_scale
+    if scale.ndim == 3 and scale.shape[2] == 1:
+        scale = scale.squeeze(-1)
+    if scale.ndim == 1:
+        scale = scale.reshape(1, -1).expand(int(b_packed.shape[0]), -1)
+    if scale.ndim != 2:
+        raise XQTBackendError("INT2 Triton dequant expects scale to be 1D or 2D")
+    zero = b_zero
+    if zero is not None:
+        if zero.ndim == 3 and zero.shape[2] == 1:
+            zero = zero.squeeze(-1)
+        if zero.ndim == 1:
+            zero = zero.reshape(1, -1).expand(int(b_packed.shape[0]), -1)
+        if zero.ndim != 2:
+            raise XQTBackendError("INT2 Triton dequant expects zero to be 1D or 2D")
+        zero = zero.to(device=b_packed.device, dtype=scale.dtype)
+    rows = int(b_packed.shape[0])
+    output = torch.empty((rows, int(cols)), device=b_packed.device, dtype=output_dtype)
+    total = rows * int(cols)
+    grid = lambda meta: (triton.cdiv(total, meta["BLOCK_SIZE"]),)
+    _dequant_int2_weight_kernel[grid](
+        b_packed,
+        scale.to(device=b_packed.device),
+        zero if zero is not None else b_packed,
+        output,
+        rows,
+        int(cols),
+        b_packed.stride(0),
+        scale.stride(0),
+        scale.stride(1),
+        0 if zero is None else zero.stride(0),
+        0 if zero is None else zero.stride(1),
+        output.stride(0),
+        output.stride(1),
+        has_zero=zero is not None,
+        group_size=int(group_size),
+        BLOCK_SIZE=256,
+        num_warps=4,
+    )
+    return output
+
+
+def dequantize_int3_weight_triton(
+    b_packed: torch.Tensor,
+    b_scale: torch.Tensor,
+    *,
+    group_size: int,
+    cols: int,
+    b_zero: torch.Tensor | None = None,
+    output_dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Decode packed INT3 weights into a dense CUDA tensor using Triton."""
+    _require_triton()
+    _require_cuda_tensors(b_packed)
+    scale = b_scale
+    if scale.ndim == 3 and scale.shape[2] == 1:
+        scale = scale.squeeze(-1)
+    if scale.ndim == 1:
+        scale = scale.reshape(1, -1).expand(int(b_packed.shape[0]), -1)
+    if scale.ndim != 2:
+        raise XQTBackendError("INT3 Triton dequant expects scale to be 1D or 2D")
+    zero = b_zero
+    if zero is not None:
+        if zero.ndim == 3 and zero.shape[2] == 1:
+            zero = zero.squeeze(-1)
+        if zero.ndim == 1:
+            zero = zero.reshape(1, -1).expand(int(b_packed.shape[0]), -1)
+        if zero.ndim != 2:
+            raise XQTBackendError("INT3 Triton dequant expects zero to be 1D or 2D")
+        zero = zero.to(device=b_packed.device, dtype=scale.dtype)
+    rows = int(b_packed.shape[0])
+    output = torch.empty((rows, int(cols)), device=b_packed.device, dtype=output_dtype)
+    total = rows * int(cols)
+    grid = lambda meta: (triton.cdiv(total, meta["BLOCK_SIZE"]),)
+    _dequant_int3_weight_kernel[grid](
         b_packed,
         scale.to(device=b_packed.device),
         zero if zero is not None else b_packed,
@@ -1097,6 +1451,7 @@ def gemm_int4_dequant_triton(
     *,
     group_size: int = 128,
     activation: str | None = None,
+    is_biased: bool = False,
 ) -> torch.Tensor:
     """INT4 weight-only dequant GEMM using Triton."""
     _require_triton()
@@ -1106,21 +1461,13 @@ def gemm_int4_dequant_triton(
 
     packed = b_packed.to(torch.uint8)
     padded_k = int(packed.shape[1]) * 2
-    low = packed & 0x0F
-    high = (packed >> 4) & 0x0F
-    unpacked = torch.stack((low, high), dim=-1).reshape(packed.shape[0], -1)
-    signed = torch.where(
-        unpacked > 7,
-        unpacked.to(torch.int16) - 16,
-        unpacked.to(torch.int16),
-    ).to(torch.float32)
     groups = int(padded_k) // int(group_size)
     scale = b_scale.to(device=a.device, dtype=torch.float32)
     if scale.ndim == 3 and scale.shape[2] == 1:
         scale = scale.squeeze(-1)
     if scale.ndim == 1:
-        scale = scale.reshape(1, -1).expand(signed.shape[0], -1)
-    if scale.shape != (signed.shape[0], groups):
+        scale = scale.reshape(1, -1).expand(int(packed.shape[0]), -1)
+    if scale.shape != (int(packed.shape[0]), groups):
         raise XQTBackendError(
             "gemm_int4_dequant expects b_scale to match [out_features, k/group_size]"
         )
@@ -1128,6 +1475,123 @@ def gemm_int4_dequant_triton(
     dense_weight = dequantize_int4_weight_triton(
         packed,
         scale,
+        group_size=int(group_size),
+        cols=int(a.shape[1]),
+        b_zero=b_zero,
+        output_dtype=compute_dtype,
+        is_biased=is_biased,
+    )
+    return _run_dense_triton_gemm(
+        a.to(compute_dtype) if a.dtype not in {torch.float16, torch.bfloat16} else a,
+        dense_weight,
+        None if bias is None else bias.to(device=a.device, dtype=_dense_triton_output_dtype(a)),
+        activation=activation,
+        transpose_b=True,
+    )
+
+
+def gemm_int2_dequant_triton(
+    a: torch.Tensor,
+    b_packed: torch.Tensor,
+    b_scale: torch.Tensor,
+    b_zero: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    *,
+    group_size: int = 64,
+    activation: str | None = None,
+) -> torch.Tensor:
+    """INT2 weight-only dequant GEMM using Triton."""
+    _require_triton()
+    _require_cuda_tensors(a, b_packed)
+    if a.ndim != 2 or b_packed.ndim != 2:
+        raise XQTBackendError("gemm_int2_dequant expects 2D GEMM inputs")
+
+    # M=1 decode fast path: single-stage register-fused GEMV (zero DRAM intermediate roundtrip)
+    if a.shape[0] == 1 and b_zero is None and bias is None and activation is None:
+        N = int(b_packed.shape[0])
+        K = int(a.shape[1])
+        if K % group_size == 0 and K % 64 == 0:
+            scale_2d = b_scale.squeeze(-1) if b_scale.ndim == 3 else b_scale
+            out = torch.empty((1, N), device=a.device, dtype=torch.float16)
+            BLOCK_N = 32
+            BLOCK_K = 64
+            grid = (triton.cdiv(N, BLOCK_N),)
+            _gemv_int2_fused_kernel[grid](
+                a.contiguous(),
+                b_packed.contiguous(),
+                scale_2d.contiguous(),
+                out,
+                N,
+                K,
+                GROUP_SIZE=int(group_size),
+                BLOCK_N=BLOCK_N,
+                BLOCK_K=BLOCK_K,
+                num_warps=2,
+            )
+            return out.to(dtype=a.dtype)
+
+    compute_dtype = torch.bfloat16 if a.dtype == torch.bfloat16 else torch.float16
+    dense_weight = dequantize_int2_weight_triton(
+        b_packed,
+        b_scale,
+        group_size=int(group_size),
+        cols=int(a.shape[1]),
+        b_zero=b_zero,
+        output_dtype=compute_dtype,
+    )
+    return _run_dense_triton_gemm(
+        a.to(compute_dtype) if a.dtype not in {torch.float16, torch.bfloat16} else a,
+        dense_weight,
+        None if bias is None else bias.to(device=a.device, dtype=_dense_triton_output_dtype(a)),
+        activation=activation,
+        transpose_b=True,
+    )
+
+
+def gemm_int3_dequant_triton(
+    a: torch.Tensor,
+    b_packed: torch.Tensor,
+    b_scale: torch.Tensor,
+    b_zero: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    *,
+    group_size: int = 64,
+    activation: str | None = None,
+) -> torch.Tensor:
+    """INT3 weight-only dequant GEMM using Triton."""
+    _require_triton()
+    _require_cuda_tensors(a, b_packed)
+    if a.ndim != 2 or b_packed.ndim != 2:
+        raise XQTBackendError("gemm_int3_dequant expects 2D GEMM inputs")
+
+    # M=1 decode fast path: single-stage register-fused GEMV (zero DRAM intermediate roundtrip)
+    if a.shape[0] == 1 and b_zero is None and bias is None and activation is None:
+        N = int(b_packed.shape[0])
+        K = int(a.shape[1])
+        if K % group_size == 0 and K % 64 == 0:
+            scale_2d = b_scale.squeeze(-1) if b_scale.ndim == 3 else b_scale
+            out = torch.empty((1, N), device=a.device, dtype=torch.float16)
+            BLOCK_N = 32
+            BLOCK_K = 64
+            grid = (triton.cdiv(N, BLOCK_N),)
+            _gemv_int3_fused_kernel[grid](
+                a.contiguous(),
+                b_packed.contiguous(),
+                scale_2d.contiguous(),
+                out,
+                N,
+                K,
+                GROUP_SIZE=int(group_size),
+                BLOCK_N=BLOCK_N,
+                BLOCK_K=BLOCK_K,
+                num_warps=2,
+            )
+            return out.to(dtype=a.dtype)
+
+    compute_dtype = torch.bfloat16 if a.dtype == torch.bfloat16 else torch.float16
+    dense_weight = dequantize_int3_weight_triton(
+        b_packed,
+        b_scale,
         group_size=int(group_size),
         cols=int(a.shape[1]),
         b_zero=b_zero,
@@ -1396,6 +1860,8 @@ TRITON_GEMM_KERNEL_METADATA: dict[str, dict[str, Any]] = {
 __all__ = [
     "TRITON_GEMM_KERNEL_METADATA",
     "TritonGemmSchedule",
+    "dequantize_int2_weight_triton",
+    "dequantize_int3_weight_triton",
     "dequantize_int4_weight_triton",
     "dequantize_nvfp4_weight_triton",
     "gemm_reference",
@@ -1406,6 +1872,8 @@ __all__ = [
     "gemm_bf16_triton",
     "gemm_int8_triton",
     "gemm_fp8_triton",
+    "gemm_int2_dequant_triton",
+    "gemm_int3_dequant_triton",
     "gemm_int4_dequant_triton",
     "gemm_nvfp4_packed_activation_reference",
     "gemm_nvfp4_packed_activation_triton",

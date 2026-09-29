@@ -14,8 +14,9 @@ import json
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
-from xqt.core.errors import XQTArtifactError
+from xqt.core.errors import XQTArtifactError, XQTConfigError
 from xqt.contracts.external import probe_external_quant_config
+from xqt.contracts.kv_cache_quant import KvCacheQuantizationSpec
 from xqt.contracts.quant_pair_schema import (
     DEFAULT_SIDECAR_NAME,
     QuantPairManifest,
@@ -105,7 +106,41 @@ def _kv_cache_dtype_from_metadata(metadata: Mapping[str, Any]) -> str | None:
                 kv = compute_meta.get("kv_cache_quant")
     if not isinstance(kv, Mapping):
         return None
-    dtype = kv.get("dtype") or kv.get("kv_cache_dtype")
+    raw_spec = kv.get("spec", kv.get("quantization_spec"))
+    if raw_spec is None and (
+        kv.get("mode") == "per_tensor_scale" or isinstance(kv.get("layers"), Mapping)
+    ):
+        raise XQTArtifactError(
+            "XQT per-tensor KV scale artifacts require a typed quantization spec"
+        )
+    if raw_spec is not None:
+        if not isinstance(raw_spec, Mapping):
+            raise XQTArtifactError("kv_cache_quant.spec must be a mapping")
+        try:
+            spec = KvCacheQuantizationSpec.from_dict(raw_spec)
+        except XQTConfigError as exc:
+            raise XQTArtifactError(f"invalid KV-cache quantization spec: {exc}") from exc
+        declared_dtype = kv.get("dtype") or kv.get("kv_cache_dtype")
+        if (
+            declared_dtype is not None
+            and str(declared_dtype).strip().lower() != spec.dtype
+        ):
+            raise XQTArtifactError(
+                "kv_cache_quant.dtype does not match its quantization spec"
+            )
+        if spec.scale_mode != "static_calibrated":
+            raise XQTArtifactError(
+                "serving config requires a static calibrated KV artifact; "
+                f"got scale_mode={spec.scale_mode!r}"
+            )
+        if spec.value_domain != "cache_entry":
+            raise XQTArtifactError(
+                "serving config requires KV scales calibrated from cache_entry values; "
+                f"got value_domain={spec.value_domain!r}"
+            )
+        dtype = spec.dtype
+    else:
+        dtype = kv.get("dtype") or kv.get("kv_cache_dtype")
     if dtype is None:
         return None
     text = str(dtype).strip().lower()

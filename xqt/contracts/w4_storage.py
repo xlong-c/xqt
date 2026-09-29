@@ -15,6 +15,7 @@ from .packing_int4 import (
     _quantize_grouped_fp4_weight,
     _unpack_int4,
 )
+from .precision_format import PrecisionFormatSpec, resolve_precision_format
 
 
 def _packed_w4_from_float_weight(
@@ -209,6 +210,10 @@ class W4StorageInt8MmaLinear(nn.Module):
         return _unpack_int4(self.packed_weight, self.padded_input_features)[
             :, : self.input_features
         ]
+
+    @property
+    def precision_format(self) -> PrecisionFormatSpec:
+        return resolve_precision_format("int4")
 
     def storage_nbytes(self) -> int:
         total = int(self.packed_weight.nbytes) + int(self.group_scale.nbytes)

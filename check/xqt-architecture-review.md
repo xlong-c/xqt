@@ -226,7 +226,7 @@ engine 能力描述存在三套词汇: `runtime/engine_resolve.py` (maturity 4 �
 | `pipeline/pass_manager.py` `SequentialPipeline` | 宣称的 pass manager, 实际零调用方 | grep 仅出现于自身定义与 `pipeline/__init__.py:3` 导出 |
 | `core/registry.py` 三套 registry 查询侧 | `PASS_REGISTRY.get/build`, `RECIPE_REGISTRY`, `EXPORTER_REGISTRY` 全部零调用; `register_recipe`/`register_exporter` 连注册调用都没有 | 实际查表由 `export_pass.py:269` 的普通 dict `_FORMAT_HANDLERS` 承担 |
 | `pipeline/preflight.py` `preflight_optimization_config` | 主链无人调用 (optimize_model 与 session 都不走 preflight), 仅 5 个测试使用; 但 `docs/md/architecture/xqt.md:115` 已把它文档化为公开入口 | 方向已定: 接入主链 (workflow 运行前执行 preflight), 而不是删除 |
-| `quant/quantizers/nvfp4_weight_only.py` | 392 行孤儿; 但 `research/xqt-quant-inference-architecture/README.md:40` 的 quantizer 表已列出 | 方向已定: 完成接线 (注册 route + `quantizers/__init__` 导出), 若验证实现不完整再删 |
+| `quant/quantizers/nvfp4_weight_only.py` | 392 行孤儿; 但 `third_party/research/xqt-quant-inference-architecture/README.md:40` 的 quantizer 表已列出 | 方向已定: 完成接线 (注册 route + `quantizers/__init__` 导出), 若验证实现不完整再删 |
 | `quant/backends/bitsandbytes.py`, `transformers.py` | 各 3 行空占位 | `__all__=[]`, 零 import |
 | `gemm/backends/tilelang_marlin.py` | 122 行零引用 | 不在 backends/__init__ 导出; 处置随 2.2 迁移一并收尾 |
 | `runtime/engine.py` `HybridInferenceEngine`, `model_runner.py`, `composite_inference.py`, `composite_branch.py` 的 `CompositeBranchModule` | 生产零调用, 仅 tests 实例化; `CompositeBranchModule` 无任何子类 | 公共 API 面由 tests 支撑, 宣称的 "混合推理引擎" 主入口名不副实 |
@@ -336,7 +336,7 @@ engine 能力描述存在三套词汇: `runtime/engine_resolve.py` (maturity 4 �
 
 - `HybridInferenceEngine` (engine.py, 324 行): 完整但很薄, 实质能力是 `apply_execution_policy` (policy.py), 且生产已直接调用它 (`model/flux2_klein/load.py:580`, 绕过 engine 类). `from_quantized_model` 是 execution_policies/compute_config 唯一端到端消费示例. 文档 (`docs/md/explanation/xqt-inference.md` "路径 A", FRAMEWORK.md:92) 宣传为主入口, 实际零接线. 接入 deploy 主链需新增第三类 runtime handle, 且无 validate/benchmark 配套, 新增能力约等于零. 倾向: **降级为 reference/交互式便利封装**, 同步修正两处文档宣称.
 - `ModelRunner` (model_runner.py, 187 行): 纯组装壳, 无独有 capability; 真实的 contract 消费已由模块自行完成 (`runtime/modules/kv_attention.py:319` 直接调 `consume_runtime_quant_contract`). 2026-08-03 一次性交付后 dormant. 其 report() 可由 `build_runtime_manifest` + `benchmark_prefill_decode` 两行替代. 倾向: **降级或删除均可**, 删除损失仅 tests 与 research 叙事.
-- `composite_inference.py` (304 行): 三者中唯一活跃维护 (最近两个提交触及), 且有 tests 之外的真实消费者 (`research/xqt-gemm/bench_sm89_svdq_official_mlp_parity_v1.py:48` Nunchaku parity gate, 收益记录在 docs/md/XQT.md:51). 倾向: **保留**, 仅修正文档定位; 顺带注意 `fuse_composite_modules` 当前因 `CompositeBranchModule` 无子类而是 no-op.
+- `composite_inference.py` (304 行): 三者中唯一活跃维护 (最近两个提交触及), 且有 tests 之外的真实消费者 (`third_party/research/xqt-gemm/bench_sm89_svdq_official_mlp_parity_v1.py:48` Nunchaku parity gate, 收益记录在 docs/md/XQT.md:51). 倾向: **保留**, 仅修正文档定位; 顺带注意 `fuse_composite_modules` 当前因 `CompositeBranchModule` 无子类而是 no-op.
 
 **未决 2 (已定: 混合方案): contracts 层边界 (3.7, 路线图 16)**
 
@@ -357,7 +357,7 @@ engine 能力描述存在三套词汇: `runtime/engine_resolve.py` (maturity 4 �
 **未决 4 (已定): "生产零调用" 结论的外部引用确认 (审阅局限)**
 
 - 全工作区 (docs/research/learn/config/examples/infer/tools/scripts/pyproject) 排查结果: 死代码嫌疑 (`SequentialPipeline`, 三套 registry 及 register 函数, `CompositeBranchModule`, `is_optimization_workflow_source`, `tilelang_marlin`, `gemm.common`) **零代码引用**, 删除在本工作区范围内安全.
-- 两个文档化例外: `preflight_optimization_config` 在 `docs/md/architecture/xqt.md:115` 被写为 "workflow preflight 入口" - 要么接入主链 (optimize_model/session 调用), 要么修正文档; `quantizers/nvfp4_weight_only.py` 在 `research/xqt-quant-inference-architecture/README.md:40` 的 quantizer 表中列为存在 - 要么完成接线, 要么修正文档.
+- 两个文档化例外: `preflight_optimization_config` 在 `docs/md/architecture/xqt.md:115` 被写为 "workflow preflight 入口" - 要么接入主链 (optimize_model/session 调用), 要么修正文档; `quantizers/nvfp4_weight_only.py` 在 `third_party/research/xqt-quant-inference-architecture/README.md:40` 的 quantizer 表中列为存在 - 要么完成接线, 要么修正文档.
 - 唯一无法自查的范围: 本工作区之外的私有脚本若直接 import xqt 内部模块, 需另行确认; 当前按工作区内零引用执行删除 (已与维护者确认).
 
 ## 7. 审阅局限

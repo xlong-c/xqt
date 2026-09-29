@@ -36,6 +36,7 @@ from xqt.runtime.graph_decode import CudaGraphDecodeSession
 
 from xqt.kernels.ops._impl.triton.spec_decode_kernels import (
     decode_attention_rows_forward_triton,
+    rope_write_qkv_rows_int8_triton,
     rope_write_qkv_rows_triton,
 )
 
@@ -189,7 +190,11 @@ class DSparkDrafter(nn.Module):
         z = hidden_states
         for layer in self.layers:
             z = layer(z)
-        head_features: list[torch.Tensor] = [z + head(z) for head in self.mtp_heads]
+        curr = z
+        head_features: list[torch.Tensor] = []
+        for head in self.mtp_heads:
+            curr = curr + head(curr)
+            head_features.append(curr)
         conf_logits = self.conf_head(z)
         return head_features, conf_logits
 
@@ -222,7 +227,12 @@ class DSparkDrafter(nn.Module):
             ffn_hidden_size=ffn_hidden_size,
             conf_threshold=conf_threshold,
         ).to(device=device, dtype=dtype)
-        state = torch.load(path, map_location=device, weights_only=True)
+        if path.suffix == ".safetensors":
+            from safetensors.torch import load_file
+
+            state = load_file(str(path), device=str(device))
+        else:
+            state = torch.load(path, map_location=device, weights_only=True)
         drafter.load_state_dict(state)
         drafter.eval()
         return drafter
@@ -256,6 +266,192 @@ class DSparkDrafter(nn.Module):
         return logits.argmax(-1).tolist()
 
 
+class CausalMTPDrafter(nn.Module):
+    """Causal multi-token predictor used for the DSpark comparison.
+
+    Like every drafter in this runtime it is anchor conditioned: the input is
+    the post-final-norm state *before* the last confirmed token plus that
+    token's embedding, and head ``i`` predicts the token ``i + 1`` positions
+    after the anchor.  That is exactly the pair the verifier can always supply
+    (``_final_hidden`` rows and the emitted token id), including after a
+    correction.  Each head consumes only the feature produced by the preceding
+    head, so head ``i`` can only depend on the confirmed prefix and the legal
+    predictions ``< i``.  The small bottleneck keeps the draft path cheap; the
+    target LM head is supplied by the decode session and evaluated for all
+    heads in one batch.
+    """
+
+    head_offset = 0
+
+    def __init__(
+        self,
+        hidden_size: int = 2048,
+        num_heads: int = 4,
+        bottleneck_size: int = 256,
+        *,
+        blocks: int = 1,
+        state_features: int = 0,
+    ) -> None:
+        super().__init__()
+        if num_heads < 1:
+            raise ValueError("num_heads must be positive")
+        if blocks < 1:
+            raise ValueError("blocks must be positive")
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.bottleneck_size = int(bottleneck_size)
+        self.blocks = int(blocks)
+        # Width of the state input.  0 (the default) means "one final-hidden
+        # vector", which is the original contract; a larger value lets the
+        # drafter read the concatenated layer rows the target session captures
+        # for free during verification (the features the DSpark draft uses).
+        self.state_features = int(state_features) or self.hidden_size
+        # Mixing layer for (state, anchor embedding, mode).  Initialising it as
+        # [I | 0 | 0] keeps the untrained cascade equivalent to a state-only
+        # drafter; training learns how to read the anchor and the mode.
+        self.input_fc = nn.Linear(
+            self.state_features + 2 * hidden_size, hidden_size, bias=False
+        )
+        with torch.no_grad():
+            self.input_fc.weight.zero_()
+            self.input_fc.weight[:, :hidden_size].copy_(torch.eye(hidden_size))
+        # Mode 0 = state after the anchor, mode 1 = state before it.  The
+        # runtime can only serve mode 1 (see SpecDecodeSession), mode 0 exists
+        # for offline replay against the cached single-step states.
+        self.mode_embed = nn.Embedding(2, hidden_size)
+        nn.init.zeros_(self.mode_embed.weight)
+        heads = []
+        for _ in range(num_heads):
+            blocks_list = [
+                nn.Sequential(
+                    nn.RMSNorm(hidden_size),
+                    nn.Linear(hidden_size, bottleneck_size),
+                    nn.SiLU(),
+                    nn.Linear(bottleneck_size, hidden_size),
+                )
+                for _ in range(self.blocks)
+            ]
+            with torch.no_grad():
+                nn.init.zeros_(blocks_list[-1][-1].weight)
+                nn.init.zeros_(blocks_list[-1][-1].bias)
+            heads.append(nn.ModuleList(blocks_list))
+        self.mtp_heads = nn.ModuleList(heads)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        anchor_embeddings: torch.Tensor | None = None,
+        mode: torch.Tensor | int = 0,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        if hidden_states.dim() == 2:
+            hidden_states = hidden_states.unsqueeze(0)
+        drafter_dtype = next(self.parameters()).dtype
+        previous = hidden_states.to(dtype=drafter_dtype)
+        if previous.shape[-1] != self.state_features:
+            raise XQTBackendError(
+                f"drafter expects {self.state_features} state features, got "
+                f"{previous.shape[-1]}"
+            )
+        if anchor_embeddings is None:
+            anchor = torch.zeros(
+                *previous.shape[:-1], self.hidden_size, dtype=drafter_dtype,
+                device=previous.device,
+            )
+        else:
+            anchor = anchor_embeddings.to(dtype=drafter_dtype)
+            # Left-pad to the state's rank, so a bare [H] vector, a [B, H]
+            # batch and a [B, 1, H] runtime row all reach the concat below.
+            while anchor.dim() < previous.dim():
+                anchor = anchor.unsqueeze(0)
+            if anchor.shape[-1] != self.hidden_size:
+                raise XQTBackendError(
+                    f"anchor must carry {self.hidden_size} features, got "
+                    f"{anchor.shape[-1]}"
+                )
+            lead = previous.shape[:-1]
+            if anchor.shape[:-1] != lead:
+                if len(anchor.shape[:-1]) != len(lead) or not all(
+                    got == want or got == 1
+                    for got, want in zip(anchor.shape[:-1], lead)
+                ):
+                    raise XQTBackendError(
+                        f"anchor batch shape {tuple(anchor.shape[:-1])} does not "
+                        f"match state {tuple(lead)}"
+                    )
+                anchor = anchor.expand(*lead, self.hidden_size)
+        if isinstance(mode, int):
+            mode_tensor = torch.full(
+                (1,), mode, dtype=torch.long, device=previous.device
+            )
+        else:
+            mode_tensor = mode.to(device=previous.device, dtype=torch.long).reshape(-1)[:1]
+        mode_vector = (
+            self.mode_embed(mode_tensor)
+            .reshape(1, 1, -1)
+            .to(dtype=drafter_dtype)
+            .expand(*previous.shape[:-1], self.hidden_size)
+        )
+        curr = self.input_fc(torch.cat([previous, anchor, mode_vector], dim=-1))
+        features: list[torch.Tensor] = []
+        for head in self.mtp_heads:
+            for block in head:
+                curr = curr + block(curr)
+            features.append(curr)
+        # Keep the same graph/output contract as DSpark.  Causal MTP does not
+        # use confidence pruning in the first comparison; every requested head
+        # is a legal prediction and K controls how many are verified.
+        conf_logits = torch.full(
+            (previous.shape[0], previous.shape[1], self.num_heads),
+            20.0,
+            dtype=curr.dtype,
+            device=curr.device,
+        )
+        return features, conf_logits
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str | Path,
+        *,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> "CausalMTPDrafter":
+        path = Path(path)
+        with open(path.parent / "config.json", "r", encoding="utf-8") as handle:
+            config = json.load(handle)
+        drafter = cls(
+            hidden_size=int(config.get("hidden_size", 2048)),
+            num_heads=int(config.get("num_heads", config.get("num_draft_tokens", 4))),
+            bottleneck_size=int(config.get("bottleneck_size", 256)),
+            blocks=int(config.get("blocks", 1)),
+            state_features=int(config.get("state_features", 0)),
+        ).to(device=device, dtype=dtype)
+        if path.suffix == ".safetensors":
+            from safetensors.torch import load_file
+
+            state = load_file(str(path), device=str(device))
+        else:
+            state = torch.load(path, map_location=device, weights_only=True)
+        missing, unexpected = drafter.load_state_dict(state, strict=False)
+        unexpected = [key for key in unexpected if not key.startswith("input_fc.")]
+        if unexpected:
+            raise XQTBackendError(f"unexpected drafter keys: {unexpected}")
+        allowed_missing = {"input_fc.weight", "mode_embed.weight"}
+        if missing and not set(missing) <= allowed_missing:
+            raise XQTBackendError(f"missing drafter keys: {missing}")
+        # Layer ids the state input was trained on, so a session can rebuild the
+        # matching capture.  Empty for final-hidden-only drafters.
+        layer_ids = tuple(int(item) for item in config.get("capture_layer_ids", ()))
+        if layer_ids and len(layer_ids) * drafter.hidden_size != drafter.state_features:
+            raise XQTBackendError(
+                f"checkpoint declares {len(layer_ids)} captured layers but a "
+                f"{drafter.state_features}-wide state input"
+            )
+        drafter.capture_layer_ids = layer_ids
+        drafter.eval()
+        return drafter
+
+
 class SpecDecodeSession:
     """Greedy generation with prompt-lookup drafting and exact verification.
 
@@ -270,7 +466,8 @@ class SpecDecodeSession:
         session: CudaGraphDecodeSession,
         *,
         draft_tokens: int = 4,
-        drafter: PromptLookupDrafter | DSparkDrafter | NullDrafter | None = None,
+        drafter: PromptLookupDrafter | DSparkDrafter | CausalMTPDrafter | NullDrafter | None = None,
+        secondary_drafter: CausalMTPDrafter | None = None,
     ) -> None:
         if not isinstance(session, CudaGraphDecodeSession):
             raise XQTBackendError("SpecDecodeSession wraps a CudaGraphDecodeSession")
@@ -279,18 +476,30 @@ class SpecDecodeSession:
         self._session = session
         self._k = int(draft_tokens)
         self._drafter = drafter
+        # Mode-1 trunk for the dual-trunk causal MTP setup; ``None`` falls back
+        # to skipping the draft whenever the mode-1 state is the only one.
+        self._secondary_drafter = secondary_drafter
         self._final_hidden: torch.Tensor | None = None
         self._prompt_tokens = 0
-        if session._kv_quant != "none":
-            # ``decode_attention_rows_forward_triton`` has no k_scale/v_scale
-            # parameters and requires the cache's last dim to equal head_dim,
-            # so an int4 cache fails a shape check and an int8 cache fails to
-            # compile in ``tl.dot``. Surface that here instead of inside Triton.
+        if session._kv_quant not in {"none", "int8"}:
+            # INT4/HyQuant caches use packed or split layouts that need their
+            # own multi-row attention contract. Keep those routes explicit until
+            # they have a verifier kernel and parity test of their own.
             raise XQTBackendError(
-                "SpecDecodeSession verify requires kv_quant='none' (bf16 KV); "
+                "SpecDecodeSession verify requires kv_quant='none' or 'int8'; "
                 f"got kv_quant={session._kv_quant!r}. The rows attention kernel "
-                "cannot read a quantized cache - build the "
-                "CudaGraphDecodeSession with kv_quant='none'."
+                "does not support this packed/split cache layout."
+            )
+        if session._kv_quant == "int8" and not bool(session._int8_activations):
+            # The BF16-activation rows path and the single-row route use
+            # different GEMM accumulation shapes.  That can move a marginal
+            # vocabulary argmax even though the INT8 attention kernel itself
+            # is numerically aligned.  The true-INT8 W4A8 path is the validated
+            # exact combination; keep the mixed route out of the public API
+            # until its row-wise projection parity is proven.
+            raise XQTBackendError(
+                "SpecDecodeSession kv_quant='int8' requires "
+                "int8_activations=True for exact verifier parity"
             )
         # ``rope_write_qkv_rows_triton`` writes slot ``pos + row`` for every
         # row with no mask, and reads the RoPE tables at the same offset, so an
@@ -310,6 +519,10 @@ class SpecDecodeSession:
         self._head_dim = session.head_dim
         self._hidden = session.hidden_size
         self._attention_splits = int(session._attention_splits)
+        # Largest valid length this session will ever verify. Declaring it lets the
+        # verifier tile shrink to match (see ``rows_attention_tile``); ``None`` means
+        # the cache capacity, i.e. the verifier tile AR is also using.
+        self._attention_valid_budget = getattr(session, "_attention_valid_budget", None)
         self._valid_lens = torch.zeros(
             self._rows, dtype=torch.int32, device=self._device
         )
@@ -321,9 +534,38 @@ class SpecDecodeSession:
         self._draft_pad = session.token  # unused; placeholder for symmetry
         self._graphs: list[torch.cuda.CUDAGraph] = []
         self._dspark_graphs: list[torch.cuda.CUDAGraph] = []
-        self._dspark_in_hidden = torch.zeros(
-            (1, 1, self._hidden), dtype=torch.bfloat16, device=self._device
+        # A drafter may widen its state input beyond the final hidden (the
+        # causal MTP heads can read the concatenated captured layer rows, the
+        # same features the DSpark draft consumes).  Those rows come from the
+        # target's own capture buffers, which a session only allocates when it
+        # was built with ``capture_layer_ids``.
+        self._state_features = int(
+            getattr(drafter, "state_features", 0) or self._hidden
         )
+        if self._state_features != self._hidden:
+            if session.captured_rows is None or session.captured_prefill is None:
+                raise XQTBackendError(
+                    f"drafter reads {self._state_features} state features but the "
+                    "target session captures none; build the CudaGraphDecodeSession "
+                    "with capture_layer_ids"
+                )
+            if int(session.captured_rows.shape[1]) != self._state_features:
+                raise XQTBackendError(
+                    f"drafter reads {self._state_features} state features but the "
+                    f"target session captures {int(session.captured_rows.shape[1])}"
+                )
+        self._dspark_in_hidden = torch.zeros(
+            (1, 1, self._state_features), dtype=torch.bfloat16, device=self._device
+        )
+        # Anchor token for anchor-conditioned drafters (causal MTP).  The token
+        # id is written from the host each round; the embedding lookup happens
+        # inside the captured draft graph.
+        self._dspark_anchor_ids = torch.zeros(1, 1, dtype=torch.long, device=self._device)
+        # 0 = state after the anchor (accepted draft), 1 = state before it.
+        self._dspark_modes = torch.zeros(1, dtype=torch.long, device=self._device)
+        # Persistent draft outputs: a captured graph writes these buffers on
+        # every replay, so the reader never depends on capture-time bindings.
+        self._dspark_tokens_buf = torch.zeros(self._rows, dtype=torch.long, device=self._device)
         self._dspark_tokens_out: torch.Tensor | None = None
         self._dspark_confs_out: torch.Tensor | None = None
         self._window_cpu = torch.zeros(
@@ -415,6 +657,15 @@ class SpecDecodeSession:
         k_caches = self._session.k_cache
         v_caches = self._session.v_cache
         session = self._session
+        rows_attention_impl = session._attention_impl
+        if session._kv_quant == "int8" and rows_attention_impl in {
+            "cuda",
+            "cuda_hyquant",
+        }:
+            # CudaGraphDecodeSession resolves these names to its TC decode
+            # implementation for ordinary INT8 KV; the rows wrapper exposes
+            # the concrete implementation name rather than the backend alias.
+            rows_attention_impl = "tc"
         for index, layer in enumerate(model.model.layers):
             residual = hidden
             attention = layer.self_attn
@@ -433,9 +684,6 @@ class SpecDecodeSession:
                 q, k, v = session._project_qkv_w4a8(
                     index, layer, self._norm_int8_buf, self._norm_scale_buf
                 )
-                q = q.contiguous()
-                k = k.contiguous()
-                v = v.contiguous()
             else:
                 normed = session._norm(layer.input_layernorm, hidden, quantize)
                 if fused is not None:
@@ -446,47 +694,72 @@ class SpecDecodeSession:
                         attention.k_proj(normed),
                         attention.v_proj(normed),
                     )
-                # Contiguous [1, heads, ROWS, head_dim] buffers: the Triton
-                # wrappers reshape into (heads, ROWS, head_dim) views, and
-                # non-contiguous inputs would make those reshapes silently copy
-                # into scrap tensors that the kernels never write back.
-                q = (
-                    qkv[0]
-                    .reshape(1, rows, self._heads, self._head_dim)
-                    .transpose(1, 2)
-                    .contiguous()
-                )
-                k = (
-                    qkv[1]
-                    .reshape(1, rows, self._kv_heads, self._head_dim)
-                    .transpose(1, 2)
-                    .contiguous()
-                )
-                v = (
-                    qkv[2]
-                    .reshape(1, rows, self._kv_heads, self._head_dim)
-                    .transpose(1, 2)
-                    .contiguous()
-                )
-            q_out = torch.empty_like(q)
-            rope_write_qkv_rows_triton(
-                q,
-                k,
-                v,
-                session.rope_cos,
-                session.rope_sin,
-                q_out,
-                k_caches[index],
-                v_caches[index],
-                self._pos,
+                # ``[1, heads, ROWS, head_dim]`` views: the fused projection's rows
+                # are laid out ``[ROWS, heads, head_dim]``, so this is a strided
+                # view, not a copy. ``rope_write_qkv_rows_triton`` takes the head
+                # and row strides explicitly, so nothing has to be materialised.
+                q = qkv[0].reshape(1, rows, self._heads, self._head_dim).transpose(1, 2)
+                k = qkv[1].reshape(
+                    1, rows, self._kv_heads, self._head_dim
+                ).transpose(1, 2)
+                v = qkv[2].reshape(
+                    1, rows, self._kv_heads, self._head_dim
+                ).transpose(1, 2)
+            # Contiguous: the rope kernel stores ``[heads, ROWS, head_dim]`` row-major,
+            # so a strided ``q_out`` would take the stores into a temporary.
+            q_out = torch.empty(
+                (1, self._heads, rows, self._head_dim),
+                device=q.device,
+                dtype=q.dtype,
             )
-            out = decode_attention_rows_forward_triton(
-                q_out,
-                k_caches[index],
-                v_caches[index],
-                self._valid_lens,
-                splits=self._attention_splits,
-            )
+            if session._kv_quant == "int8":
+                rope_write_qkv_rows_int8_triton(
+                    q,
+                    k,
+                    v,
+                    session.rope_cos,
+                    session.rope_sin,
+                    q_out,
+                    k_caches[index],
+                    v_caches[index],
+                    session.k_scale[index],
+                    session.v_scale[index],
+                    self._pos,
+                )
+                out = decode_attention_rows_forward_triton(
+                    q_out,
+                    k_caches[index],
+                    v_caches[index],
+                    self._valid_lens,
+                    splits=self._attention_splits,
+                    implementation=rows_attention_impl,
+                    valid_len_budget=self._attention_valid_budget,
+                    k_scale=session.k_scale[index],
+                    v_scale=session.v_scale[index],
+                    block_l=64,
+                    exact_single_row=True,
+                )
+            else:
+                rope_write_qkv_rows_triton(
+                    q,
+                    k,
+                    v,
+                    session.rope_cos,
+                    session.rope_sin,
+                    q_out,
+                    k_caches[index],
+                    v_caches[index],
+                    self._pos,
+                )
+                out = decode_attention_rows_forward_triton(
+                    q_out,
+                    k_caches[index],
+                    v_caches[index],
+                    self._valid_lens,
+                    splits=self._attention_splits,
+                    implementation=rows_attention_impl,
+                    valid_len_budget=self._attention_valid_budget,
+                )
             # [heads, ROWS, head_dim] -> [ROWS, heads * head_dim]
             out = out.permute(1, 0, 2).reshape(rows, -1)
             if quantize:
@@ -563,19 +836,57 @@ class SpecDecodeSession:
         self._dspark_tokens_out = logits.argmax(-1)
         self._dspark_confs_out = conf_logits.squeeze(0).squeeze(0)
 
-    def _capture_dspark(self) -> None:
-        """Capture the DSpark draft graph once."""
+    def _draft_body_causal_mtp(self, trunk: CausalMTPDrafter | None = None) -> None:
+        """Causal MTP draft pass on the same stable buffers as DSpark.
 
-        if self._dspark_graphs or not isinstance(self._drafter, DSparkDrafter):
+        ``trunk`` selects which head cascade runs; the runtime keeps one
+        separately trained trunk per mode.  Outputs land in persistent buffers
+        so a replay of either captured graph can be read back safely.
+        """
+
+        drafter = self._drafter if trunk is None else trunk
+        assert isinstance(drafter, CausalMTPDrafter)
+        anchor = self._model.model.embed_tokens(self._dspark_anchor_ids)
+        feats, _ = drafter(self._dspark_in_hidden, anchor, self._dspark_modes)
+        n_draft = min(self._k, drafter.num_heads)
+        stacked = torch.cat([feats[i].squeeze(1) for i in range(n_draft)], dim=0)
+        head_fn = (
+            self._session._lm_head_override
+            if self._session._lm_head_override is not None
+            else self._model.lm_head
+        )
+        logits = head_fn(stacked)
+        self._dspark_tokens_buf[:n_draft].copy_(logits.argmax(-1))
+
+    def _capture_dspark(self) -> None:
+        """Capture one draft graph per available trunk."""
+
+        if self._dspark_graphs:
             return
+        if not isinstance(self._drafter, (DSparkDrafter, CausalMTPDrafter)):
+            return
+        if isinstance(self._drafter, CausalMTPDrafter):
+            trunks: list[CausalMTPDrafter | None] = [None]
+            if isinstance(self._secondary_drafter, CausalMTPDrafter):
+                trunks.append(self._secondary_drafter)
+        else:
+            trunks = [None]
         with torch.inference_mode():
-            for _ in range(3):
-                self._draft_body_dspark()
-            torch.cuda.synchronize()
-            self._dspark_graphs.append(torch.cuda.CUDAGraph())
-            with torch.cuda.graph(self._dspark_graphs[0]):
-                self._draft_body_dspark()
-            torch.cuda.synchronize()
+            for trunk in trunks:
+                for _ in range(3):
+                    if isinstance(self._drafter, CausalMTPDrafter):
+                        self._draft_body_causal_mtp(trunk)
+                    else:
+                        self._draft_body_dspark()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    if isinstance(self._drafter, CausalMTPDrafter):
+                        self._draft_body_causal_mtp(trunk)
+                    else:
+                        self._draft_body_dspark()
+                torch.cuda.synchronize()
+                self._dspark_graphs.append(graph)
 
     def _capture(self) -> None:
         """Capture the verify graph once (requires prefill done)."""
@@ -610,6 +921,11 @@ class SpecDecodeSession:
         fits. Truncation is applied to ``max_new_tokens`` and never to ``k``:
         ``rows`` and the captured graph are fixed at construction, so a
         smaller ``k`` would not narrow the write window.
+
+        Stats distinguish all verified prefix matches (``accepted_draft_tokens``)
+        from accepted drafts actually returned before/including EOS
+        (``emitted_accepted_draft_tokens``). Neither includes correction or bonus
+        tokens. Use the latter for useful acceptance-length measurements.
         """
 
         session = self._session
@@ -640,17 +956,35 @@ class SpecDecodeSession:
         steps = 0
         total_draft = 0
         total_accepted = 0
+        emitted_accepted = 0
+        # Keep the acceptance loop testable with lightweight objects that do
+        # not run ``__init__`` (and therefore predate this optional tuning
+        # field). Real sessions always populate it in their constructor.
+        attention_valid_budget = getattr(self, "_attention_valid_budget", None)
 
-        is_dspark = isinstance(self._drafter, DSparkDrafter)
+        is_dspark = isinstance(self._drafter, (DSparkDrafter, CausalMTPDrafter))
+        is_causal_mtp = isinstance(self._drafter, CausalMTPDrafter)
         if is_dspark:
             pld_drafter = None
-            dspark_drafter: DSparkDrafter = self._drafter
+            dspark_drafter = self._drafter
             lm_head_fn = (
                 session._lm_head_override
                 if session._lm_head_override is not None
                 else self._model.lm_head
             )
-            last_hidden = session.last_hidden
+            # Anchor-conditioned drafters consume the state next to the last
+            # emitted token together with that token's own embedding; both are
+            # available in every round.  The prefill tensor is the state before
+            # the first emitted token, i.e. mode 1.
+            if is_causal_mtp and self._state_features != self._hidden:
+                # Widened state: the captured layer rows at the pre-anchor
+                # position of the first generated token.
+                last_hidden = session.captured_prefill[
+                    prompt_tokens - 1 : prompt_tokens, :
+                ]
+            else:
+                last_hidden = session.last_hidden
+            last_mode = 1 if is_causal_mtp else 0
             if not self._dspark_graphs:
                 self._capture_dspark()
         else:
@@ -669,24 +1003,55 @@ class SpecDecodeSession:
             if draft is not None:
                 pass
             elif is_dspark:
-                if last_hidden is not None and k == self._k and self._dspark_graphs:
+                trunk = last_mode if len(self._dspark_graphs) > 1 else 0
+                if (
+                    last_hidden is not None
+                    and k == self._k
+                    and self._dspark_graphs
+                    and trunk < len(self._dspark_graphs)
+                ):
+                    self._dspark_anchor_ids.fill_(int(tokens[-1]))
+                    if is_causal_mtp:
+                        self._dspark_modes.fill_(last_mode)
                     self._dspark_in_hidden.copy_(
-                        last_hidden.reshape(1, 1, self._hidden)
+                        last_hidden.reshape(1, 1, self._state_features)
                     )
-                    self._dspark_graphs[0].replay()
-                    assert self._dspark_tokens_out is not None
-                    assert self._dspark_confs_out is not None
-                    tokens_list = self._dspark_tokens_out.tolist()
-                    probs_list = torch.sigmoid(self._dspark_confs_out).tolist()
+                    self._dspark_graphs[trunk].replay()
                     draft = []
-                    for idx in range(1, len(tokens_list) + 1):
-                        if probs_list[idx] >= self._drafter.conf_threshold:
-                            draft.append(tokens_list[idx - 1])
-                        else:
-                            break
+                    if is_causal_mtp:
+                        draft = self._dspark_tokens_buf[:k].tolist()
+                    else:
+                        assert self._dspark_tokens_out is not None
+                        assert self._dspark_confs_out is not None
+                        tokens_list = self._dspark_tokens_out.tolist()
+                        probs_list = torch.sigmoid(self._dspark_confs_out).tolist()
+                        for idx in range(1, len(tokens_list) + 1):
+                            if probs_list[idx] >= self._drafter.conf_threshold:
+                                draft.append(tokens_list[idx - 1])
+                            else:
+                                break
                 elif last_hidden is not None and k > 0:
-                    assert dspark_drafter is not None
-                    draft = dspark_drafter.draft(last_hidden, lm_head_fn, k)
+                    active = dspark_drafter
+                    if (
+                        is_causal_mtp
+                        and last_mode == 1
+                        and self._secondary_drafter is not None
+                    ):
+                        active = self._secondary_drafter
+                    assert active is not None
+                    if is_causal_mtp:
+                        anchor_ids = torch.tensor(
+                            [[int(tokens[-1])]], dtype=torch.long, device=self._device
+                        )
+                        anchor = self._model.model.embed_tokens(anchor_ids)
+                        feats, _ = active(last_hidden, anchor, last_mode)
+                        n_draft = min(k, active.num_heads)
+                        stacked = torch.cat(
+                            [feats[i].squeeze(1) for i in range(n_draft)], dim=0
+                        )
+                        draft = lm_head_fn(stacked).argmax(-1).tolist()
+                    else:
+                        draft = active.draft(last_hidden, lm_head_fn, k)
                 else:
                     draft = []
             elif pld_drafter is not None and k > 0:
@@ -713,6 +1078,20 @@ class SpecDecodeSession:
                 raise ValueError(
                     f"verify window writes slots {base}..{base + self._rows - 1} "
                     f"but max_cache_len is {self._max_cache_len}"
+                )
+            if (
+                attention_valid_budget is not None
+                and base + self._rows > attention_valid_budget
+            ):
+                # Same shape as the check above: row r attends [0, base+r+1), so the
+                # largest valid length this round is base+rows. Past the declared
+                # budget the verifier tile is narrower than a split and the reduction
+                # regroups, which silently changes the greedy choice -- raise instead.
+                # Host-side ints only, no device sync.
+                raise ValueError(
+                    f"verify window reaches valid length {base + self._rows} but the "
+                    f"attention_valid_budget is {attention_valid_budget}; raise "
+                    "the budget or rebuild the session"
                 )
             pad = len(draft) + 1
             # Row r lands at slot base+r (padded rows re-write the last real
@@ -753,12 +1132,30 @@ class SpecDecodeSession:
 
             if is_dspark:
                 assert self._final_hidden is not None
-                last_hidden = self._final_hidden[accepted : accepted + 1, :]
+                if is_causal_mtp:
+                    # The verify rows expose the state of window[accepted]: the
+                    # last accepted draft, or the pre-correction token when
+                    # nothing was accepted.  The emitted round token (bonus or
+                    # correction) is one step ahead of every computed state, so
+                    # the drafter always consumes (state before the anchor,
+                    # anchor) -- the same contract DSpark uses.  A widened
+                    # drafter reads the captured layer rows at that same row.
+                    if self._state_features != self._hidden:
+                        assert self._session.captured_rows is not None
+                        last_hidden = self._session.captured_rows[
+                            accepted : accepted + 1, :
+                        ]
+                    else:
+                        last_hidden = self._final_hidden[accepted : accepted + 1, :]
+                    last_mode = 1
+                else:
+                    last_hidden = self._final_hidden[accepted : accepted + 1, :]
             elif pld_drafter is not None:
                 pld_drafter.observe(emitted)
 
-            for tok in emitted:
+            for emitted_index, tok in enumerate(emitted):
                 tokens.append(tok)
+                emitted_accepted += int(emitted_index < accepted)
                 if tok in eos_token_ids:
                     hit_eos = True
                     break
@@ -771,8 +1168,19 @@ class SpecDecodeSession:
             "drafted_tokens": total_draft,
             "accepted_draft_tokens": total_accepted,
             "mean_accepted_per_step": (total_accepted / steps if steps else 0.0),
+            # Verification may match drafts beyond an EOS in the same window.
+            # Only the drafts actually returned count toward useful acceptance.
+            "emitted_accepted_draft_tokens": emitted_accepted,
+            "mean_emitted_accepted_per_step": (
+                emitted_accepted / steps if steps else 0.0
+            ),
         }
         return tokens, stats
 
 
-__all__ = ["DSparkDrafter", "PromptLookupDrafter", "SpecDecodeSession"]
+__all__ = [
+    "CausalMTPDrafter",
+    "DSparkDrafter",
+    "PromptLookupDrafter",
+    "SpecDecodeSession",
+]

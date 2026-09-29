@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 
 from xqt.core.errors import XQTBackendError
+from xqt.contracts.mxfp import MXFPQuantizedTensor
 from xqt.kernels.ops.gemm.reference import dense_gemm_reference
 from xqt.kernels.ops._impl.fp4_quant_common import dequantize_nvfp4_codes
 
@@ -187,6 +188,7 @@ def dequant_gemm_epilogue_tilelang(
     activation: str | None = None,
     block_m: int = 64,
     block_n: int = 64,
+    block_k: int | None = None,
     threads: int = 128,
     num_stages: int = 2,
     target_arch: str | None = None,
@@ -213,7 +215,12 @@ def dequant_gemm_epilogue_tilelang(
         k=int(x.shape[1]),
         block_m=int(block_m),
         block_n=int(block_n),
-        block_k=int(min(int(x.shape[1]), int(block_n))),
+        block_k=int(
+            min(
+                int(x.shape[1]),
+                int(block_n) if block_k is None else int(block_k),
+            )
+        ),
         threads=int(threads),
         num_stages=int(num_stages),
         target_arch=target_arch,
@@ -408,6 +415,29 @@ def mxfp4_packed_dequant_gemm_epilogue_reference(
 ) -> torch.Tensor:
     """Reference MXFP4 packed dequantized GEMM with optional epilogue."""
 
+    if scale.dtype == torch.uint8:
+        if int(group_size) != 32:
+            raise XQTBackendError("standard MXFP4 requires a 32-value E8M0 scale block")
+        scale_bytes = scale.squeeze(-1) if scale.ndim == 3 and scale.shape[-1] == 1 else scale
+        if scale_bytes.ndim != 2:
+            raise XQTBackendError("standard MXFP4 E8M0 scales must be shaped [N, groups]")
+        artifact = MXFPQuantizedTensor(
+            format_name="mxfp4",
+            storage=packed_weight.to(device=x.device),
+            scale=scale_bytes.to(device=x.device),
+            logical_shape=(int(packed_weight.shape[0]), int(input_features)),
+            padded_k=int(packed_weight.shape[1]) * 2,
+        )
+        dequantized_weight = artifact.dequantize(dtype=x.dtype)
+        runtime_bias = None if bias is None else bias.to(device=x.device, dtype=x.dtype)
+        return dense_gemm_reference(
+            x,
+            dequantized_weight,
+            runtime_bias,
+            activation=activation,
+            transpose_b=True,
+        )
+
     return fp4_packed_dequant_gemm_epilogue_reference(
         x,
         packed_weight,
@@ -435,6 +465,12 @@ def mxfp4_packed_dequant_gemm_epilogue_tilelang(
     target_arch: str | None = None,
 ) -> torch.Tensor:
     """CUDA-only packed MXFP4 entry reusing the signed-int4 TileLang kernel."""
+
+    if scale.dtype == torch.uint8:
+        raise XQTBackendError(
+            "TileLang MXFP4 kernel still consumes signed-int4 approximation storage; "
+            "standard E2M1/E8M0 artifacts require a standard MXFP kernel"
+        )
 
     return fp4_packed_dequant_gemm_epilogue_tilelang(
         x,
@@ -505,6 +541,11 @@ def mxfp4_packed_activation_gemm_epilogue_tilelang(
     """TileLang MXFP4 GEMM that accepts packed activation and packed weight."""
 
     require_cuda_tensors(packed_activation, activation_scale, packed_weight, weight_scale)
+    if weight_scale.dtype == torch.uint8 or activation_scale.dtype == torch.uint8:
+        raise XQTBackendError(
+            "TileLang MXFP4 kernel does not consume E8M0 scale bytes; "
+            "standard MXFP4 GEMM is not implemented by this kernel"
+        )
     if packed_activation.dtype != torch.uint8 or packed_weight.dtype != torch.uint8:
         raise XQTBackendError("TileLang MXFP4 packed activation path expects uint8 packed tensors")
     if packed_activation.ndim != 2 or packed_weight.ndim != 2:
