@@ -7219,3 +7219,1443 @@ spec-vs-AR A/B；下一步只允许在固定 graph/readback runtime 上做 paire
 ### 适用边界与回退
 
 标准 MXFP scale 保持 uint8 E8M0 `[N, padded_K / 32]`，legacy FP4 bridge 继续使用浮点 group scale。SVDQ native path 仍限制 sm_89、FP16/BF16 和 inference-only 执行；当前 TVM-FFI 对 FP16/BF16 GELU 使用分段路径，遇到不支持的设备或 autograd 时回退到既有 PyTorch/reference 实现。结果是正确性和 runtime contract 证据，不代表独立 kernel 微基准收益。
+
+## R-088 · Ada SM89 FP8 VC Attention
+
+XQT 为 RTX 4070 Ti SUPER 实现了 [VC-Attention](https://arxiv.org/abs/2609.15810)
+的 ExpCast E4M3 前向算子。参考了 [Open-VC 技术报告与接口](https://github.com/MachGen/open-vc-attention/tree/2e03d3eae851c08f1d4877f4304c27529f7d73a8)。
+上游 CUDA 调度依赖 SM100/SM103，因此 Ada 版本使用 SM89 的 `m16n8k32` FP8 MMA
+计算 QK 和 PV，通过 TVM FFI 交付。`cuobjdump` 确认 `.so` 含 SM89 镜像及
+`QMMA.16832.F32.E4M3.E4M3` 指令。
+
+Q/K/V 各按 32 token 块量化，QK 比较各块最大值之前应用 Q/K 反量化系数。ExpCast 的
+E4M3 概率直接输入 PV，分母累加同一批编码的解码值。每次 running max 上升都会重缩放此前
+的分子和分母。可选 `smooth_v=True` 对连续块做 V 去均值及加回，适合验证重构误差。上游的
+在线 k-means 重排、Blackwell packed 调度及 V residual repair 属于各自独立的实现阶段。
+
+### 同机测试
+
+RTX 4070 Ti SUPER (`sm_89`)，Ubuntu 24.04 / WSL2，CUDA 13.1 编译器，PyTorch
+2.14.0+cu130，TVM FFI 0.1.11。输入为连续 BF16 `[1,8,S,128]` 的非因果 self-attention，
+`smooth_v=False`，固定种子的合成高斯输入。两条路线均预热 10 次，分别捕获完整调用，
+交替测 5 轮 CUDA Graph replay，每轮 30 次，取各自轮均值的中位数。VC 耗时含三次 FP8
+准备及 attention。误差对照前 128 个 query 的 FP32 PyTorch math SDPA 输出。
+
+| S | PyTorch Flash SDPA (ms) | VC Attention (ms) | SDPA / VC | 相对 L2 | 最大绝对误差 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 0.0282 | 0.0297 | 0.95× | 5.40% | 0.03993 |
+| 2048 | 0.2377 | 0.2227 | 1.07× | 5.53% | 0.01518 |
+| 4096 | 0.9505 | 0.6915 | 1.37× | 5.55% | 0.00848 |
+| 8192 | 3.5717 | 2.5372 | 1.41× | 5.64% | 0.00550 |
+
+测试覆盖 FP16/BF16、GQA、非连续输入、部分 tile、矩形因果 mask、运行中最大值变化与
+CUDA Graph 复用输入缓冲。算子与 kernel 基础设施共 44 个测试通过，Compute Sanitizer
+memcheck 对 7 个专项测试报告 0 errors。实测收益适用于上述算子形状，真实模型误差、
+模型端到端收益与 `smooth_v=True` 的性能仍待验证。调用方通过显式 API 选择本算子。
+形状、精度或 GPU 超出支持范围时，由调用方选择常规 SDPA。
+
+### 源码、构建与复测
+
+- [CUDA 实现](../../../xqt/kernels/jit/csrc/attention/vc_attention_sm89_kernel.cu)
+- [TVM FFI 绑定](../../../xqt/kernels/jit/csrc/attention/vc_attention_sm89_tvm_binding.cpp)
+- [算子入口](../../../xqt/kernels/ops/attention/__init__.py)
+- [专项测试](../../../tests/kernels/test_vc_attention_sm89.py)
+- [配对测时脚本](../../../tools/benchmark_vc_attention_sm89.py)
+
+从仓库根目录运行以下命令。构建使用已安装的 CUDA toolkit、C++ 编译器及 Ninja。
+预编译库通过 `apache-tvm-ffi` 加载，并链接 CUDA 13 runtime。
+
+```bash
+python -c 'from xqt.kernels.ops.attention import build_vc_attention_library as build; print(build("build/xqt-vc-attention/xqt_vc_attention_sm89.so"))'
+python tools/benchmark_vc_attention_sm89.py build/xqt-vc-attention/xqt_vc_attention_sm89.so
+```
+
+```python
+from xqt.kernels.ops.attention import vc_attention
+
+out = vc_attention(q, k, v, library="build/xqt-vc-attention/xqt_vc_attention_sm89.so")
+```
+
+输入为同一 SM89 GPU 上的 FP16/BF16 `[B,H,S,128]`，返回值与 Q 的形状和 dtype 一致。
+`is_causal=True` 采用 SDPA 的左上角因果 mask。调用方可省略 `library` 来触发源代码惰性构建。
+
+## R-089 · 按 XQT 原生 CUDA 布局重写 SM89 VC Attention
+
+CUDA tile kernel 与 TVM FFI 绑定分别由 nvcc 和 C++ 编译器编译，通过共享 launcher 声明连接。
+绑定负责 DLPack 合约校验、字节偏移、设备守卫及当前 stream，CUDA 源码负责 workspace 和计算。
+构建沿用 XQT 的 `CompileSpec` 与 Ninja，launcher 头文件内容参与缓存键。
+
+KV 瓦片沿用 R-088 的 swizzle 与预打包布局。每个 block 用 16 字节 `cp.async.cg` 预取下一块
+K/V，在当前块计算期间进行搬运。两个 shared-memory stage 交替使用，每次进入 tile 前等待异步
+搬运并执行 CTA 同步，以确保共享块读完后再复用。采纳双缓冲的依据是下表与 R-088 同运行配对
+验证，R-088 的同步加载仍作为性能对照。
+
+与 R-088 相同的本机环境、BF16 合成输入和 CUDA Graph 测量口径。三条路线在同一进程里交替测量，
+计入每次 VC 调用的三次 FP8 准备，四种长度的全张量输出均与 R-088 逐元素完全一致。
+
+| S | PyTorch Flash SDPA (ms) | R-088 VC (ms) | R-089 VC (ms) | R-088 / R-089 |
+|---:|---:|---:|---:|---:|
+| 512 | 0.02854 | 0.02969 | 0.02553 | 1.16× |
+| 2048 | 0.23541 | 0.22364 | 0.17824 | 1.25× |
+| 4096 | 0.88156 | 0.64508 | 0.57804 | 1.12× |
+| 8192 | 3.47942 | 2.47859 | 2.26385 | 1.09× |
+
+44 项算子及 JIT 回归测试通过，7 项专项测试在 Compute Sanitizer memcheck 与 racecheck 下均通过。
+适用范围见 R-088。性能数据只覆盖该合成算子负载。配对脚本支持显式提供 R-088 库作为第二个参数。
+
+## R-090 · SM89 VC Attention 热循环归因与完整 KV tile 特化
+
+目标是降低 RTX 4070 Ti SUPER 上长序列 VC FP8 的算子耗时。参考 [VC-Attention 论文](https://arxiv.org/html/2609.15810v1) 与 [Open-VC 技术报告](https://github.com/MachGen/open-vc-attention/blob/2e03d3eae851c08f1d4877f4304c27529f7d73a8/docs/technical-report/report.en.md)，分别验证了 V 缩放、概率编码、分母归约和驻留数的影响。论文的工作站结果包括 RTX 5090 的低比特路径，SM89 这一实现的 QK 和 PV 使用 FP8 MMA。
+
+8192 token 的 R-089 kernel 在 NCU 采样中运行于 2.66 GHz，DRAM 吞吐为峰值的 2.62%，计算吞吐为 52.17%，实际占用率 24.02%，51.95% 周期没有可发射 warp。限制四 CTA 的候选将占用率提高至 31.29%，但两次独立 NCU 采样的耗时分别为 2.11 和 2.18 ms，且时钟未锁定，因此这一调整未晋级。两 warp CTA、尾数舍入打包、延迟跨 lane 归约、按头 V 缩放与稀疏 rescale 分支的多形状收益不稳定。把分母跨 tile 保存在 MMA accumulator 中的候选在 32K 下相对 L2 误差约为 65.5%，淘汰。该候选结果只归因于所测实现。
+
+最终采用完整 KV tile 的无边界判断路径。非因果、无 V 平滑且 KV 长度整除 32 时启用。其余形状沿用通用路径。量化、ExpCast、在线归一化语义保持一致。配对基准采用同一组 BF16 `[1,8,S,128]` 高斯输入，三种路线轮换计时，预热 10 次，5 轮 CUDA Graph event 测时。每轮重复 30 次，16K 及以上重复 8 次。表中为轮均值中位数，VC 耗时计入输入准备，七个形状的结果都与 R-089 完全一致。
+
+| S | BF16 Flash SDPA (ms) | R-089 (ms) | R-090 (ms) | BF16 / R-090 |
+|---:|---:|---:|---:|---:|
+| 512 | 0.02816 | 0.02540 | 0.02505 | 1.12× |
+| 1024 | 0.06406 | 0.05550 | 0.05461 | 1.17× |
+| 2048 | 0.23531 | 0.17797 | 0.17533 | 1.34× |
+| 4096 | 0.88408 | 0.57453 | 0.55316 | 1.60× |
+| 8192 | 3.48376 | 2.28782 | 2.22614 | 1.56× |
+| 16384 | 13.85856 | 8.76900 | 8.58392 | 1.61× |
+| 32768 | 55.11949 | 34.20428 | 33.35181 | 1.65× |
+
+复用规则是长序列先查可发射 warp、寄存器及依赖链，再判断是否值得提高驻留。仅提高 occupancy 不能证明吞吐收益。下一阶段可测试更宽 K tile 以降低每 token 的归约与同步频率，比较双 query stage 重叠软最大值计算和 MMA 的收益与寄存器成本。mid-window 遍历的优先级取决于真实视频激活的局部性。
+
+## R-091 · SM89 VC Attention 的 MMA 发射与 ExpCast 上界化简
+
+目标是定位 RTX 4070 Ti SUPER 上限制长序列 VC FP8 的指令，并检验相对 BF16 Flash SDPA 的 2× 目标。环境：Ubuntu 24.04 WSL2，driver 610.88，CUDA 13.1，PyTorch 2.14.0+cu130，TVM FFI 0.1.11。原生 SM89 `mma.sync` 独立微基准用相同 CTA 配置、每 warp 8192 条 MMA，交替测 FP8/BF16，时钟未锁定。792 CTA ×128 threads、8 条累加链测得 173.3/87.1 TFLOP/s（1.99×），单 warp 1/4/8 条链均约 32 cycles/warp MMA。这是隔离吞吐和发射间隔，不是硬件峰值或单指令依赖延迟。[VC-Attention 论文](https://arxiv.org/html/2609.15810v1) 报告 B200 Wan2.2 FP8 相对 BF16 FA4 为 1.59×，与这里的 PyTorch Flash SDPA 基线不可直接横比。
+
+**定位。** Nsight Compute 2025.4 对 BF16 `[1,8,8192,128]` 非因果 attention 主 kernel（高斯输入，seed 1729）采集 1 次 launch、18 pass，`--clock-control none`，SpeedOfLight、SchedulerStats、WarpStateStats、InstructionStats、SourceCounters、LaunchStats，加两项 tensor counter。R-090 执行 33,554,432 条 warp QMMA，Tensor Core active 为 37.04%，53.60% scheduler 周期无 eligible warp。SASS 源码页采样中，`stall_math` 约 134K，其中 128.7K 在 QMMA PC：QK 57.6K、PV 71.1K。QK 四条串行累加的末条及 PV 第一条最突出，`stall_math` 是数学管线不可用的归因，不等于 RAW 延迟。非 MMA 热点包括 tile 同步/控制流（约 25K barrier 样本归属 BSSY PC）、ExpCast/取最大值、共享访存。额外共享 wavefront 为 18,874,368：概率 `STS.U16` 8,388,608、以 V 为主的 `LDGSTS` 6,291,456、`LDS` 4,194,304。各指标非互斥，不能相加换算成墙钟时间。另用 PyTorch profiler 预热 10 次、采集 12 次，32K GPU kernel 中位时间为 Q/K 各约 144 µs、V 155 µs、主循环 30.79 ms；量化仅约 1.4%，不是长序列优先项。
+
+**实现与回退。** 仅当非因果、无 V 平滑、KV 整除 32，且 Q/KV 均不少于 4096 时，交错四组独立 QK MMA，保持每组沿 head dimension 的累加次序。每项 score 不超过 running max，因此原 ExpCast 的编码值至多 `round(119.65) = 120`，只删除上界 clamp，保留低端 clamp、原舍入、分母和 PV。其余情况沿用 R-090；workspace、TVM FFI ABI、支持 dtype 均未变。复测保持同量 QMMA：tensor active 37.04%→39.14%，动态 FMNMX 58,720,256→41,943,040，寄存器/线程 157→161，共享冲突不变，无 eligible 周期 53.60%→55.49%。QK/PV 数学管线样本降至 53.9K/68.0K；采样未锁频，不以 NCU 毫秒衡量加速。
+
+**同轮算子 A/B。** BF16 `[1,8,S,128]` 高斯输入，seed 1729，PyTorch Flash SDPA（强制 FLASH_ATTENTION）/ R-090 / R-091 轮换顺序。预热 10 次、5 轮 CUDA Graph event 测时、每轮 30 次 replay（≥16K 时 8 次），取轮均值中位数，计入 FP8 准备。
+
+| S | BF16 Flash SDPA (ms) | R-090 (ms) | R-091 (ms) | BF16 / R-091 |
+|---:|---:|---:|---:|---:|
+| 512 | 0.02819 | 0.02475 | 0.02468 | 1.14× |
+| 1024 | 0.06354 | 0.05495 | 0.05407 | 1.18× |
+| 2048 | 0.24465 | 0.18120 | 0.18531 | 1.32× |
+| 4096 | 0.91658 | 0.59508 | 0.56043 | 1.64× |
+| 8192 | 3.61953 | 2.29465 | 2.18539 | 1.66× |
+| 16384 | 14.32419 | 8.81635 | 8.33854 | 1.72× |
+| 32768 | 57.16966 | 34.44045 | 32.43645 | 1.76× |
+
+七个形状均逐元素匹配 R-090；相对 FP32 math SDPA 的前 128 行相对 L2 为 5.40–5.59%。48 项回归通过；11 项专项 memcheck 0 errors、racecheck 0 hazards；扩展 BF16/FP16 的长序列部分 query CTA 测试。32K 耗时比同轮 R-090 低 5.8%；相对同轮 BF16 的 2× 目标为 28.58 ms，尚需降低约 11.9%。此处仅为独立算子，未测视频端到端速度。
+
+**未采纳。** 32K 用 shuffle/字节重排替代概率共享交换，35.00 ms vs R-090 34.46 ms；padding 34.76 ms。交错 QK 后将 U16 对合并成 U32 store 为 33.54 ms vs 同轮仅交错 32.89 ms；PV 每 4 组集中发射为 32.94 ms。K/V `ldmatrix` 在 32K 约 33.69–35.51 ms vs 同轮仅交错 33.29 ms；双 tile 同步 36.76 ms vs 33.11 ms；三缓冲交错当前 PV 与下一 tile QK 为 35.05–37.05 ms vs 32.99 ms。以上候选均在对应 A/B 中逐元素匹配，未推广。下一步优先探索不增加共享/寄存器峰值的 tile 扩展，以及能减少每 tile rescale 的严格等价改写；共享冲突降低必须用整算子收益确认，不能由计数器单独推断。
+
+本机证据位于 `build/xqt-vc-attention/`，`r091-artifacts.json` 记录测量配置和产物 SHA-256：`benchmark-r091.json`、`r090-profile-baseline-compare.ncu-rep`、`r091-final.ncu-rep` 与 SASS CSV、`r091-mma-probe-paired.txt`、候选 A/B JSONL；可加载库为 `xqt_vc_attention_sm89_r091.so`。
+
+## R-092 · SM89 长序列非整 KV tile 的尾掩码外提
+
+**目标与口径。** 继续缩小 RTX 4070 Ti SUPER 上相对 BF16 Flash SDPA 的 2× 差距。[Open-VC B200 性能页](https://github.com/MachGen/open-vc-attention/blob/2e03d3eae851c08f1d4877f4304c27529f7d73a8/docs/performance.md) 使用 MiniMax-H3 `[73397,56,128]` 真实激活的 7/14/56 heads、BF16 FA4 4.0.0b33，算子 kernel 2.00–2.03×，完整调用 1.97–2.00×。这与 R-091 引用的原 VC-Attention Wan2.2 1.59× 是不同结果。此处匹配长度与部分 head 数但只用高斯合成输入，基线为本机 PyTorch Flash SDPA；无上游私有激活、不做模型端到端外推。
+
+**实现与回退。** 对非因果、无 V 平滑、Q/KV 均至少 4096 且 KV 不整除 32 的形状，循环主体启用 R-091 的四路 QK 交错调度及 ExpCast 上界化简；最后一个 tile 单独执行并将超界 score 置为 `-inf`，因此补齐的 token 不进入分母。其他路径保持原派发、量化粒度、workspace 和 ABI。BF16 尾块特化静态资源为 167 寄存器/线程、18,944 B 共享内存、无 local/stack；R-091 通用路径为 157 寄存器、同样共享内存。
+
+**未采纳。** 物理 64-token tile 的共享内存从 18,944 B 增至 37,888 B，保持 64-token 量化/softmax 语义的候选在 32K 为 37.42 ms vs 同轮 R-091 33.22 ms；它不是把原 32-token 语义保持不变的等价改写。V 双字载入、V shared XOR swizzle、独立 FP8 all-ones MMA 求和、延迟重定基线与多数 CTA warp 数调整没有稳定提速。无保护的 scale/bias fold、半精度编码和 per-head V scale 的高斯样本收益较小且改变舍入或量化，未设为默认；不能用合成输入结论替代真实层激活的误差验证。整数尾 mask 各变体可逐元素匹配；循环外的尾块特化在 73,397 token 两次测试比 R-091 快约 5–6%，优于所测循环内运行时掩码。
+
+**同轮算子 A/B。** BF16 `[1,H,S,128]` 高斯输入，seed 1729，BF16 PyTorch Flash SDPA、R-091、R-092 在同轮轮换。预热 10 次、5 轮 CUDA Graph event 测时，取轮均值中位数；每轮 30 次 replay（≥16K 时 8 次），计入全部量化和准备。环境同 R-091。可用 `python tools/benchmark_vc_attention_sm89.py LIBRARY.so BASELINE.so --shape 7x73397 --shape 14x73397` 复测。
+
+| H | S | BF16 Flash SDPA (ms) | R-091 (ms) | R-092 (ms) | BF16 / R-092 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 4097 | 0.91791 | 0.62572 | 0.57388 | 1.60× |
+| 8 | 8193 | 3.63510 | 2.36117 | 2.23880 | 1.62× |
+| 8 | 32768 | 56.72769 | 32.72256 | 32.53870 | 1.74× |
+| 7 | 73397 | 245.24480 | 153.01286 | 143.67450 | 1.71× |
+| 14 | 73397 | 490.34738 | 309.90555 | 289.76880 | 1.69× |
+
+五组逐元素匹配 R-091，前 128 行相对 FP32 SDPA 的 L2 为 5.57–5.65%。73,397 token 的 H7/H14 对 R-091 耗时降低 6.10%/6.50%，距同机 2× 分别还要降 14.65%/15.39%。32K 整块未启用新路径，与 R-091 的 0.56% 差值不算优化。原地保留 32-token 量化粒度，尾 mask 的常量 V 测试专门检查补齐元素不污染分母。53 项回归通过；16 项专项 memcheck 0 errors、racecheck 0 hazards；Ruff 和 `git diff --check` 通过，`cuobjdump` 确认库包含 `sm_89` cubin。
+
+**复用规则。** 大部分 tile 是完整块时，把极少执行的掩码移出热循环，单独选路，避免给已整齐的路径带来寄存器和分支开销。SM89 上要进一步接近 2×，需要在不扩大 CTA 共享缓冲的前提下减少主循环发射开销，例如调度 QK、概率编码和 PV 供数；不能靠放宽量化误差或改用不同基线证明目标达成。
+
+本机证据位于 `build/xqt-vc-attention/`：`benchmark-r092.json`、`r092-tail-retune.jsonl`、`r092-last.jsonl`、`r092-static-artifacts.json`；库为 `xqt_vc_attention_sm89_r092.so`。
+
+## R-093 · SM89 概率成对编码与 PV 供数
+
+**目标与实现。** 保持 32-token K/V 双缓冲、tile 量化/在线 softmax、PV token 顺序与 TVM FFI ABI 1 不变。对 R-092 已有的长序列 QK 交错派发（非因果、无 V 平滑、Q/KV 均 ≥4096），将 ExpCast 的仿射 FMA 常数同时乘 `2^-24`。在有效编码区间，缩放不改变 binary32 的舍入；binary16 次正规数的位型按最近偶数直接给出原整数编码。用一次 `cvt.rn.f16x2.f32` 转一对、无 `.ftz` / `.NaN` 的 `max.f16x2` 做双路下界钳位，再提取低字节。不能用 `cvt.relu` 替代：它会将 NaN 转为 canonical NaN 而非原路径的零。对于长序列非整 KV 路径，将每 warp 原有的 512 B 概率缓冲排成四个 8×8 halfword 矩阵，以 `ldmatrix.x4` 读取原顺序的完整 PV A fragment；源代码在分母跨 lane 归约前读取，实际发射见 SASS。整 KV 仍用原 shared bridge；短序列、因果及平滑路径保留原标量编码和加载。回退可显式传入 R-092 `.so`，不需要 ABI 或 workspace 转换。
+
+**同轮完整算子 A/B。** RTX 4070 Ti SUPER / WSL2 / CUDA 13.1 / Torch 2.14.0+cu130，BF16 `[1,H,S,128]` 高斯输入，seed 1729；PyTorch Flash SDPA、R-092、R-093 同轮轮换。预热 10 次、5 轮 CUDA Graph event，30 次 replay/轮（≥16K 为 8），计入 Q/K/V 量化。与 B200 私有激活/FA4 仍不是同基线对照。
+
+| H × S | BF16 Flash SDPA (ms) | R-092 (ms) | R-093 (ms) | 耗时下降 | BF16 / R-093 |
+|---:|---:|---:|---:|---:|---:|
+| 8 × 4097 | 0.89088 | 0.54282 | 0.52531 | 3.23% | 1.70× |
+| 8 × 8192 | 3.33472 | 2.02864 | 1.96390 | 3.19% | 1.70× |
+| 8 × 8193 | 3.34240 | 2.07865 | 1.99690 | 3.93% | 1.67× |
+| 8 × 16384 | 13.28243 | 7.81591 | 7.50937 | 3.92% | 1.77× |
+| 8 × 32768 | 52.74816 | 30.38605 | 29.45433 | 3.07% | 1.79× |
+| 7 × 73397 | 225.27487 | 134.15640 | 129.04243 | 3.81% | 1.75× |
+| 14 × 73397 | 450.93195 | 269.80325 | 259.48935 | 3.82% | 1.74× |
+
+独立复测：8K、8193、32K、H7×73397 的耗时分别下降 2.85%、4.01%、2.53%、3.40%。H7/H14 ×73397 在首轮仍需分别降低 12.71%/13.11% 才到本机完整调用 2×。R-091 的独立 MMA 1.99× 不能当作整算子数据。
+
+**归因。** 最后一条 QK 到第一条 PV 的静态 SASS 指令间隔（不是 GPU 周期）：整 KV 主循环 212→189，非整 KV 主循环 225→180。单次有掩码的尾部展开段 247→301，不解释为全路径都变短。BF16 长序列尾特化 167→157 寄存器/线程，整 KV 仍 161；两者均 18,944 B 共享内存，零 local/stack。NCU 2025.4，H8×8193 同一 kernel 采集，shared bank conflict 总量 13.86M→1.47M、tensor active 39.39%→40.89%、平均 eligible warps/scheduler/cycle 0.642→0.623。H8×8192 tensor active 40.44%→41.40%；计数器用于归因，不用于计时或推断单条数据依赖的等待周期。
+
+**正确性。** 七组 BF16 A/B 及四组复测与 R-092 逐元素一致，前 128 个 query 对 FP32 SDPA 相对 L2 5.51–5.66%。额外 18 组 BF16/FP16 GQA（整块/尾块、不同 tile 动态范围、NaN/Inf 注入）按 16-bit 位型对照无差异。逐码 SM89 探针遍历 16,777,216 对差值，覆盖各舍入阈值附近的 binary32 网格及大量特殊值，packed max 版本零差异。新增 FP16/BF16 token→V channel 路由验证，避免常量 V 掩盖 fragment 排布错误。94 项相关回归通过；专项 18 项，memcheck 0 errors、racecheck 0 hazards；Ruff、`git diff --check` 和 `sm_89` cubin 检查通过。
+
+**未采纳与复用规则。** 仅移动分母归约，一种源码改写在 BF16 整块热 kernel 上生成逐指令相同的 SASS；强制后移至 PV 后的版本未提速。单独的 register-only bridge 通过预置换 V 完全消除 shared conflict，但不缩短首条 PV 的静态距离，并且基础版 8K/32K 变慢；与 packed 编码组合的直接路径在 H7×73397 有收益，但会改变 PV 的 K 轴顺序，没有必要为小差值引入 MMA 舍入风险。单独的 `ldmatrix` 和 bank-distributed bridge 虽减少冲突也未见稳定收益。选择保持 operand 顺序的组合：先缩短编码，再在有尾路径减少供数指令；用完整调用收益而非单计数器决定是否派发。
+
+本机产物位于 `build/xqt-vc-attention/`：`xqt_vc_attention_sm89_r093.so`、`benchmark-r093.json`、`benchmark-r093-repeat.json`、`r093-sass-summary.json`、`r093-release-*.ncu-rep`，构建/验证产物哈希见 `r093-artifacts.json`。
+
+**后续瓶颈复查。** RTX 4070 Ti SUPER，BF16 `[1,8,73397,128]`，高斯输入 seed 1729。NCU 2025.4 对 R-093 主 kernel 采集一次 launch（23 passes，`--clock-control none`）。L2 hit 99.27%，DRAM/L2 吞吐分别为峰值的 1.42%/35.61%，Tensor Core active 42.45%，每个 scheduler 平均 0.654 个 eligible warp，issue active 44.22%。未发射的 `stall_math` 采样中约 55% 落在 PV QMMA、44% 落在 QK QMMA。额外 shared wavefront 集中于 `LDGSTS`。这些采样不用于估算可节省的毫秒数。另用 PyTorch CUDA trace 测 `[1,7,73397,128]`，先预热 10 对调用，再交替顺序测 6 对。BF16 kernel 和 R-093 主 kernel 中位数分别为 230.13 / 130.22 ms（1.77×），三次量化合计约 0.9 ms。
+
+**探索性 A/B。** 以发布的 R-093 和同源独立重编译为双对照。平衡最大值归约树在 8193/32768/73397 三组均变慢。提前加载头两组或四组 V fragment 没有稳定收益。非整 KV 路径把预取分支移出稳态循环，在 H8×8193、H7×73397、H14×73397 中耗时中位数分别下降 1.69%/1.10%/1.38%，同源重编译和轮间波动也在这个量级，因此留作候选。原型在对应 BF16 高斯 A/B 中逐元素匹配。证据见 `r093-diagnose-73397.ncu-rep`、`r093-kernel-split-73397.json`、`r094-probe-timing.jsonl`、`r094-prefetch-timing.jsonl`。
+
+**待验证方向。** 优先在两个现有 32-token 槽位内交错独立工作。例如在不改各输出通道累加顺序的前提下，让下一 tile 的部分 QK 与当前 tile 的 PV epilogue 交错发射。检查 stage 就绪/复用屏障、score live range 与 spill，以及 SASS 发射顺序。当前 BF16 尾特化每线程用 157 个寄存器，64 KiB shared 配置下最多 3 CTA/SM。4 CTA 驻留要求 128 寄存器/线程或更少，且需要容纳每 CTA 19,968 B 实际 shared allocation 的 carveout。优先重排 live range，并用同轮含量化延迟决定是否接受。
+
+## R-094 · SM89 VC Attention 的 V 矩阵布局与 PV 分组发射
+
+目标是在两个物理 32-token K/V 槽位内降低长序列主 kernel 的耗时。V 量化直接写入按 8 通道分组的矩阵布局。每个通道的两个 16-byte 行分别保存前、后 16 token 的编码，`cp.async.cg` 写入连续的 shared 地址。一次 `ldmatrix.x4` 为两个相邻 PV MMA 各提供两个 B 寄存器。稳态 QK 每两条独立链一组，PV 每八组输出通道 fragment 一批发射 MMA，再累加到 FP32 输出。尾块的 PV 每两组一批。QK 维度累加顺序、PV 的 K 轴顺序、每 tile 缩放、ExpCast 舍入、解码后的分母、workspace 大小和 TVM FFI ABI 均沿用 R-093。
+
+派发条件是 BF16、非因果、关闭 V 平滑、Q 与 KV 长度均至少为 32768、KV 长度不整除 32。其他输入走原布局与调度。新 kernel 使用 167 个寄存器/线程、18,944 B 静态 shared，stack/local 为 0。对照含稳态与尾块的整段静态 SASS，QMMA 均为 64 条，`LDS` 为 146→82，`LDSM` 为 2→18，`LDGSTS` 均为 34。静态计数用来核对代码生成。H7×73397 的同轮 CUDA trace 在每条路线预热 10 次、轮换 6 次后，BF16 Flash / R-093 主核 / R-094 主核中位数为 235.40 / 130.53 / 128.02 ms。R-094 主核较 R-093 快 1.92%，相对 BF16 为 1.84×。Q/K 量化各约 0.30 ms，R-094 V 量化约 0.32 ms。
+
+**同机完整调用 A/B。** RTX 4070 Ti SUPER，CUDA 13.1，PyTorch `2.14.0+cu130`。BF16 `[1,H,S,128]` 高斯输入，seed 1729。强制 PyTorch Flash SDPA，与 R-093、R-094 轮换计时。三条路线各预热 10 次，以 CUDA Graph/event 计 5 轮中位数，每轮 replay 8 次（8193 为 30 次），VC 计入 FP8 准备。正的延迟降幅表示 R-094 更快。
+
+| H×S | BF16 Flash (ms) | R-093 (ms) | R-094 (ms) | R-094 延迟降幅 | 独立复测降幅 | BF16 / R-094 首测、复测 |
+|---|---:|---:|---:|---:|---:|---:|
+| 8×8193 | 3.77624 | 2.26051 | 2.33312 | −3.21% | −3.35% | 1.62× / 1.62× |
+| 8×32768 | 59.36832 | 33.04998 | 33.08426 | −0.10% | +0.61% | 1.79× / 1.80× |
+| 8×32769 | 59.51859 | 33.54904 | 32.72499 | +2.46% | +2.17% | 1.82× / 1.82× |
+| 7×73397 | 255.59143 | 144.59007 | 141.84576 | +1.90% | +2.66% | 1.80× / 1.83× |
+| 14×73397 | 507.16379 | 289.10678 | 282.37512 | +2.33% | +2.38% | 1.80× / 1.77× |
+
+8193 回退 kernel 的寄存器数仍是 157，重新编译后的 SASS 调度有差异，该量级的回归在两次 A/B 中均出现。73K 两组按各自同轮 BF16 耗时计算，达到完整调用 2× 还需降低 R-094 延迟 8.4%–11.4%。
+
+**正确性与产物。** 两轮性能 A/B 的所有输出均等于 R-093。前 128 个 query 对 FP32 SDPA 的相对 L2 为 5.57%–5.68%。六组 16-bit 位型 A/B 覆盖 GQA、混合动态范围、NaN/Inf、BF16 极值、Q/KV 派发边界及 FP16 回退，均零差异。新增 32769 token 的 BF16 token→channel 路由用例。`tests/kernels` 共 131 项通过，两项 FlashInfer 缺失测试在已安装 FlashInfer 的本机环境下失败，复跑时仅排除这两项。用 CUDA Driver 直接加载从发布库提取的 native cubin，在小 CTA grid 上检查两种尾块奇偶、部分 query CTA 及 GQA。量化与主核 memcheck 均 0 errors、racecheck 均 0 hazards。XQT `build_vc_attention_library` 产出 `xqt_vc_attention_sm89_r094.so`，含 `sm_89` ELF，无 PTX，SHA-256 为 `5c55bce4838588d39c95dca4cfe44c42f7a4d2a344c3c8d070122434a9ecacde`。同机证据在构建目录的 `benchmark-r094*.json`、`r094-kernel-split-73397.json`、`r094-exact.json` 和 sanitizer 日志中。
+
+**未采纳方案与复用规则。** 两槽跨 tile 预播种和延迟 PV epilogue 在 H7×73397 慢约 4.7%–10.9%。128 寄存器上限即使配合共享 Q 缓存也有溢出，慢约 3.7%–7.5%。后移预取、K 矩阵打包、改 CTA warp 数均变慢。单独使用 V 矩阵布局或 QK 二路分组的变化接近同源重编译的波动。精确 lane shuffle 概率桥比 shared + `ldmatrix.x4` 慢。提前计算 raw score 峰值的变体变慢，延后 scale 的变体还出现位型差异。判断操作数布局收益时要与 MMA 和 epilogue 调度联合测量，并在同轮完整调用中检验，不能只用 shared 指令条数或寄存器数推断吞吐。
+
+
+## R-095 · 官方 SageAttention 2.2.0 的 SM89 基线
+
+**目标与实现。** 为标准 dense SDPA 固定高性能参考。使用 [官方 v2.2.0](https://github.com/thu-ml/SageAttention/tree/eb615cf6cf4d221338033340ee2de1c37fbdba4a)，revision `eb615cf6cf4d221338033340ee2de1c37fbdba4a`，无上游源码改动，不改 XQT 派发或安装环境。SM89 的 `sageattn()` 默认用 INT8 QK（per-thread Triton 量化，K 居中）、E4M3 PV（逐通道 V 量化）、`fp32+fp16` 两级累加及原生 CUDA 主核。另测官方 `per_warp` 接口，仅改变 Q/K 量化粒度及其准备实现。CUDA trace 确认两个路线均调用 Ada CUDA 主核；`cuobjdump` 确认原生 `sm_89` cubin，BF16 输出特化含 `IMMA.16832.S8.S8` 和 `QMMA.16832.F32.E4M3.E4M3`。不是 SageAttention2 论文的 INT4 路径，也不是 TVM FFI 或 VC 的 ExpCast 实现。
+
+**同机完整调用。** RTX 4070 Ti SUPER、driver 610.88、NVCC 13.1.80、PyTorch `2.14.0+cu130`。相同的连续 BF16 `[1,H,S,128]` Q/K/V，非因果，自注意力，无 dropout、无 LSE；高斯随机输入，每个形状重置 seed 1729。强制 PyTorch Flash SDPA，对照冻结的 R-094 原生库。上游 CUDA 入口直接发射到默认流，各路线统一在默认流 eager 执行，用 CUDA events 计时，含每次调用的平滑、量化、转置、所有发射间隙；不计首次编译。轮换顺序，每条预热 10 次，取 5 轮每轮均值的中位数（短形状每轮 30 次，其余 8 次），另开进程独立复测。不与 R-094 旧 CUDA Graph 时序交叉求比。下表毫秒数为首测；倍率各用同进程数据。
+
+| H×S | BF16 Flash (ms) | Sage 默认 (ms) | Sage per-warp (ms) | VC R-094 (ms) | Flash / Sage 默认首测、复测 | R-094 / Sage 默认首测、复测 |
+|---|---:|---:|---:|---:|---:|---:|
+| 8×8192 | 3.493 | 1.380 | 1.369 | 2.085 | 2.53× / 2.50× | 1.51× / 1.48× |
+| 8×8193 | 3.494 | 1.400 | 1.379 | 2.191 | 2.50× / 2.51× | 1.56× / 1.57× |
+| 8×32768 | 54.291 | 19.244 | 19.132 | 30.810 | 2.82× / 2.84× | 1.60× / 1.62× |
+| 8×32769 | 54.549 | 19.351 | 19.239 | 30.515 | 2.82× / 2.82× | 1.58× / 1.58× |
+| 7×73397 | 234.467 | 80.869 | 81.279 | 131.297 | 2.90× / 2.89× | 1.62× / 1.62× |
+| 14×73397 | 468.876 | 162.670 | 162.411 | 263.624 | 2.88× / 2.88× | 1.62× / 1.62× |
+
+**主核归因。** H7×73397 在同一 CUDA profiler trace 中轮换每条路线 6 次。Flash、Sage 默认、Sage per-warp、R-094 的主核中位数分别为 222.03、73.28、74.05、122.81 ms，复测 223.33、73.39、74.87、123.55 ms。Sage 默认额外 GPU kernel 合计 2.45 / 2.27 ms，R-094 约 0.95 / 0.90 ms。独立 trace 与稳态事件计时的运行条件不同，不把两者相减估算开销。默认 Sage 的主核比 R-094 快约 1.68×；对齐 Sage 完整调用速度需要 R-094 73K 延迟下降约 38%，仅消除准备开销远远不够。此实验未做受控的独立 QK/PV 消融，不能将差距单独归因于指令类型或 tile 形状。
+
+**数值与边界。** 对所有输出检查 finite；每头等距抽 128 个 query、保留全部 K/V，用 FP32 math SDPA 比较。两次全套的相对 L2：Flash 0.229%–0.233%，Sage 默认 3.859%–3.903%，per-warp 3.907%–3.946%，R-094 5.571%–5.627%。默认 Sage 最大绝对误差 0.00337，最小 cosine 0.99924。另通过 H2×257 尾块 smoke（含 Flash split-KV trace）。仅证明所列合成 BF16 形状；未验证模型激活、GQA、因果/掩码、非默认流或模型级质量。VC 用 ExpCast，不要求与近似标准 softmax 的 Sage 位型一致。未用自写近似、论文 INT4 或预量化调用冒充完整 Sage 基线；per-warp 的速度差随形状、轮次而变，保留官方默认作为标准。现有 VC 专项 19 项通过。
+
+**复现。** 从仓库根目录执行。C++20 覆盖上游默认 C++17 以兼容本机 PyTorch headers，不改 kernel 或数值选项；构建保留上游 `-O3`、`--use_fast_math`。`cuobjdump --list-elf`、SASS 及构建日志随证据保存于 ignored 构建目录。
+
+```bash
+export PATH=/root/miniconda/envs/xdl/bin:/usr/local/cuda/bin:$PATH
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+p="$PWD/build/xqt-sageattention"
+git clone --depth 1 --branch v2.2.0 https://github.com/thu-ml/SageAttention.git "$p/upstream-v2.2.0"
+(
+  cd "$p/upstream-v2.2.0" &&
+  test "$(git rev-parse HEAD)" = eb615cf6cf4d221338033340ee2de1c37fbdba4a &&
+  TORCH_CUDA_ARCH_LIST=8.9 MAX_JOBS=2 EXT_PARALLEL=1 CXX_APPEND_FLAGS=-std=c++20 \
+    NVCC_APPEND_FLAGS='-std=c++20 --threads=2' python setup.py build_ext --inplace
+) > "$p/build-cxx20.log" 2>&1
+for run in baseline baseline-repeat; do
+  python tools/benchmark_sageattention_sm89.py "$p/upstream-v2.2.0" \
+    build/xqt-vc-attention/xqt_vc_attention_sm89_r094.so --profile-shape 7x73397 > "$p/$run.json"
+done
+```
+
+## R-096 · VC Attention 73K 精度误差拆分（探索，未改变 kernel）
+
+**目标与方法。** 用同一个 seed `1729`、H7×73397 BF16 随机输入和 R-094 原生输出，抽每头等距 128 个 query、对全部 KV 计算 FP32 SDPA。新增 `tools/diagnose_vc_attention_sm89_accuracy.py`，在 FP32 中模拟 tilewise E4M3 Q/K/V、INT8 Q/K、逐 channel V、ExpCast 和 FP8 编码指数，试图估计各类误差来源。小形状 H2×257 和目标形状均有限值、FP32 materialized 对照相对 L2 小于 `5e-6`。FP32 先反量化再矩阵乘和原生 Tensor Core/online reduction 并不等价；73K 的完整 ExpCast 模拟相对 native 输出差约 0.84% L2。因此以下消融仅作选方向的诊断，不视为 native 候选精度，更不能据此宣称 kernel 精度结果。
+
+| FP32 模拟变体 | 相对 SDPA L2 | 解释 |
+|---|---:|---|
+| 只用 E4M3 Q/K，FP32 V、精确 softmax | 3.90% | Q/K 量化单项已接近 Sage 全流程误差 |
+| FP32 Q/K、tilewise E4M3 V、精确 softmax | 2.65% | V 量化单项较小但不可忽略 |
+| FP32 Q/K/V、ExpCast 概率 | 3.11% | ExpCast/概率桥本身亦显著贡献 |
+| R-094 模拟（E4M3 Q/K/V + ExpCast） | 5.63% | 对照 R-094 native 为 5.63%，但两种计算并非数值等价 |
+| 同上，仅概率改成精确指数再 E4M3 | 5.39% | 只改善约 0.24 个百分点，不足以达到 Sage 的约 3.9% |
+| INT8 Q/K、ExpCast，V 用 tilewise E4M3 | 4.25% | 仅模拟；未编译成 VC kernel，不能报性能 |
+| INT8 Q/K、逐 channel E4M3 V、ExpCast | 4.27% | channelwise 量化在此合成输入上未见精度收益 |
+
+**决策与限制。** 不采纳“只把 ExpCast 换成 exact-exp→E4M3”及“逐 channel V 就能提升 VC 精度”的假设作为实现目标；前者模拟仍明显逊于 Sage，后者模拟略差。模拟提示三类误差互相叠加，且单项 Q/K 量化并不能解释全部差距。按用户选定的方向保留 ExpCast 路线，不引入 INT4 Sage，也不更改默认派发。尚无新原生候选，因此没有新的 kernel 延迟/精度胜者；R-094 仍是当前 VC artifact。下一轮优先考虑能同时减掉长 KV 循环开销和减少逐 tile 缩放的结构方案，并要求每个候选以实际 SM89 CUDA kernel 与固定 Sage/R-094 同机测试；在 native 验证前，不能声称达到“更快且更准”。
+
+**复现。** `PYTHONPATH="$PWD" /root/miniconda/envs/xdl/bin/python tools/diagnose_vc_attention_sm89_accuracy.py build/xqt-vc-attention/xqt_vc_attention_sm89_r094.so --shape 7x73397`。原始输出 `build/xqt-vc-attention/r096-precision-7x73397.json`，小形状输出 `build/xqt-vc-attention/r096-precision-2x257.json`。该脚本是 FP32 误差诊断而非性能 benchmark；其中模拟精度需以 native 实验复核。
+
+## R-097 · SM89 VC Attention 的原生 INT8 QK 与 ExpCast 对照
+
+**目标与实现。** 在保留 ExpCast 和 FP8 PV 的条件下缩小 R-094 与官方 Sage 的速度、精度差距。CUDA 源码增加构建期 `XQT_VC_INT8_QK` 实验开关，Q/K 仍以 32×128 元素为一组，使用对称 INT8、最大值除以 127 的 FP32 scale、nearest-even 舍入和饱和打包。QK 使用 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`，四个 K32 切片全程 INT32 累加，完成后转换 FP32 并乘原 Q/K scale 和 `1/sqrt(128)`。最大整数绝对点积为 `128*127*127=2064512`，在 INT32 与 FP32 精确整数范围内。PV、ExpCast、在线 max/sum/output 更新沿用现有实现。实验通过独立 TVM FFI 库和显式 `library` 参数调用，默认构建使用 E4M3 QK。
+
+**公平基线与方法。** RTX 4070 Ti SUPER SM89，PyTorch `2.14.0+cu130`，官方 Sage v2.2.0 revision `eb615cf6cf4d221338033340ee2de1c37fbdba4a`，冻结 R-094 SHA `5c55bce4838588d39c95dca4cfe44c42f7a4d2a344c3c8d070122434a9ecacde`。连续 BF16 `[1,H,S,128]`、非因果、seed 1729，各形状重置输入。同一默认流 eager CUDA event，完整调用含准备，10 次预热、5 轮轮换顺序，长形状每轮 8 次，8K 每轮 30 次，取轮均值中位数。误差每头等距采样 128 个 query、保留全部 KV，对照 FP32 math SDPA，所有完整输出检查 finite。独立进程复测并采集每路线 6 次轮换 CUDA trace。
+
+| 形状与测次 | Sage 完整调用 ms | R-094 完整调用 ms | INT8 QK 完整调用 ms | INT8 QK 相对 L2 |
+|---|---:|---:|---:|---:|
+| H2×257 smoke | 0.08564 | 0.05314 | 0.06007 | 3.8618% |
+| H8×8192 | 1.4221 | 2.1049 | 1.8189 | 4.1995% |
+| H8×32769 | 19.5275 | 30.4465 | 25.6330 | 4.2454% |
+| H7×73397 首测 | 80.9386 | 130.7706 | 110.5688 | 4.2530% |
+| H7×73397 独立复测 | 81.3081 | 131.1892 | 110.7699 | 4.2530% |
+
+**结果与限制。** 73K 首测/复测相对 R-094 加速 1.1827×/1.1843×，延迟约降 15.5%，相对 L2 从 5.6270% 降到 4.2530%，误差约降 24.4%。同轮 Sage 相对 L2 为 3.9032%，候选延迟仍为 Sage 的约 1.366×/1.362×，距离两个指标同时超过 Sage 仍有差距。CUDA trace 中 73K 主核中位数为 Sage 73.0577 ms、R-094 119.9677 ms、候选 99.8412 ms，其他 GPU kernel 每调用分别约 2.4524、0.9090、0.8745 ms。trace 仅用于归因，不与 event 计时相减。原生误差 4.2530% 接近 R-096 的 INT8 模拟 4.2509%，但模拟仍需逐候选验证。此结果只覆盖合成输入，模型激活和模型级质量待验证。
+
+**未采纳方案。** 原生 R-094 `smooth_v=True` 在 H7×73397 同轮完整调用为 179.5819 ms，普通 R-094 为 140.6352 ms，Sage 为 86.7334 ms。相对 L2 分别为 5.6276%、5.6270%、3.9032%，该逐块去均值路线无精度收益且慢约 27.7%。MatrixV 的 QK 四链调度与二链保持各点积累加次序，同进程配对为 110.4155/110.4731 ms，约 0.05% 差距，未建立性能收益。两种调度在所测六组非因果输入上位型一致，均保留二链为实验默认。资源日志显示 attention 特化寄存器 157–168、shared 18944 bytes，stack/local 为 0，两种调度资源一致。
+
+**回归与适用边界。** 专项 pytest 19 项通过。当前默认构建与冻结 R-094 在八组输入上逐 16-bit 位型一致，覆盖 BF16 GQA、因果、FP16 smooth-V、8192/8193、32768/32769 和 H7×73397。INT8 候选另外以 seed 2026、每头 64 个 sampled query 对照 FP32 math SDPA，补测 FP16 普通与因果 GQA、BF16 smooth-V GQA、BF16 8193/32768，全部 finite，相对 L2 分别为 3.9248%、3.2163%、3.8401%、4.1982%、4.1497%。因果对照保留原 query 位置后再采样，避免改变 causal mask。候选保留为显式实验库。源码与默认 ABI 不变更入口，实验开关在未定义时走原 FP8 路径。Ruff、py_compile 和 diff 空白检查通过。
+
+**复现与证据。** `tools/benchmark_vc_int8qk_sm89.py` 接受官方源码目录、冻结 R-094 库和候选输出库，`--shape 7x73397` 运行主比较，`--chains 4` 运行调度消融。`tools/benchmark_vc_smoothv_sm89.py` 复现 smooth-V 原生消融。原始结果在 `build/xqt-vc-attention/r097-int8qk.json`、`r097-int8qk-repeat.json`、`r097-int8qk-c4.json`、`r097-bitwise-schedule.json`，默认回归日志在 `r097-regression.log`。首测候选 SHA 为 `0a274e29d82252826a504978b147ec674421bf82ced178213f4f19518c3ae9e9`。构建脚本记录实际候选哈希和当前源码哈希，最终复测为 Sage/R-094/候选 81.0466/131.0376/110.5549 ms，误差复现一致。最终复测及官方动态库哈希在 `r097-int8qk-final.json`，补充边界误差在 `r097-candidate-boundaries.json`。基准脚本同时检查上游 revision、tracked 源码 clean 和默认流，记录实际加载的 Sage 原生库来源及哈希。
+
+## R-098 · 逐通道 V、延后反量化和 PV 累加消融（SM89）
+
+**目标与边界。** R-097 的 INT8 QK/ExpCast/FP8 PV 保持不变，检验是否可将 V scale 移出 KV 循环。实验库 opt-in，默认构建仍用 R-094 语义。逐通道路线先按 32-token tile 求 V 的 channel amax，再跨该 KV head 的整段序列归约并量化。每个 channel 的 scale 在 key 轴恒定，因此可在实数代数中移至在线 softmax 分子输出；不意味着浮点位型等价。`smooth_v` 继续走原路径。对同一量化数据比较循环内反量化、延后反量化且保留零起点 MMA + FP32 累加、延后反量化且把上一轮分子作为 MMA 累加输入三种实现。最后一种只在在线最大值变化时逐元素缩放分子。
+
+**方法。** 沿用 R-097 固定的 SageAttention v2.2.0 官方二进制、冻结 R-094、同机 SM89、BF16 seed 1729、完整调用 CUDA event、10 次预热、五轮轮换测量。对每头 128 个等距 query 保留全部 key 并对比 FP32 SDPA。另开独立 trace，将主核与所有准备 kernel 分开统计，不做 event/trace 跨环境减法。
+
+| 独立复测 H×S | Sage ms | R-094 ms | R-097 tile V ms | channel V 循环内 ms | channel V 直接 MMA ms |
+|---|---:|---:|---:|---:|---:|
+| 8×8192 | 1.4139 | 2.1078 | 1.8413 | 2.1994 | 1.8817 |
+| 8×32769 | 19.7382 | 30.9266 | 26.2382 | 33.3240 | 25.8671 |
+| 7×73397 | 82.4142 | 133.4479 | 112.7511 | 142.8116 | 110.7552 |
+
+**证据。** 73K 首测依次为 81.8079、132.5274、111.7988、142.1017、110.3251 ms。独立复测 CUDA trace 的主核依次为 73.6583、122.2268、101.6363、131.6363、100.5661 ms，其他 kernel 每调用用时 2.4787、0.9125、1.0113、1.4137、1.2774 ms。直接 MMA 相对相同量化的循环内路线明显更快，但相对现有 tile-V 路线只有 1.3%–1.8% 延迟改善，且 8K 略慢。73K 相对 L2 依次为 3.9032%、5.6270%、4.2530%、4.2769%、4.3561%。直接 MMA 输出相对循环内 channel V 样本差 0.8226% L2。此处“直接 MMA”同时改变缩放位置和 FP32 累加过程，不能只据这两条路线判定哪一项引起差异。
+
+**单独移出缩放。** 六路线同轮 H7×73397，Sage 为 82.6862 ms / 3.9032%，R-094 为 133.1643 ms / 5.6270%，R-097 tile V 为 112.0984 ms / 4.2530%。逐通道循环内、延后 + 独立 FP32、延后 + 直接 MMA 分别为 142.9246 / 119.5398 / 111.1214 ms，主核分别为 131.2384 / 108.9682 / 100.4877 ms，相对 L2 分别为 4.276892% / 4.276884% / 4.356135%。相同量化数据下，仅改变缩放位置不会重现直接 MMA 路线的误差上升，结果支持将该差异归到直接 MMA 的累加变更，而不能由此断定硬件内部舍入细节。只移出 scale 相比同量化对照可降约 16.4% 完整调用延迟，仍比 tile V 慢约 6.6%。H2×257 尾块六路线输出全部有限，误差通过基准阈值。
+
+**决策。** 不更改默认派发，不以逐通道 V 替换 R-097 的 tile V。若要同时超过 Sage，后续应检验降低 KV 循环和概率桥成本的独立变体，以及不额外增加主循环 MMA 次数的 ExpCast 精度改进。不要从逐通道对照的 31 ms 差值推断可在现有 tile-V 路径上移除同等开销。
+
+**复现。** `tools/benchmark_vc_int8qk_sm89.py` 增加 `--pv-ablation`，显式构建并加载独立库。首轮、跨形状复测、六路线对照 raw JSON 分别为 `build/xqt-vc-attention/r098-pv.json`、`r098-pv-repeat.json`、`r098-pv-hoist.json`，包含候选和基线哈希。默认专项回归见 `r098-regression-final.log`，与冻结 R-094 的默认输出位型比较见 `r098-default-bitwise-final.json`。
+
+## R-099 · ExpCast 仿射参数与概率求和消融（SM89）
+
+**筛选。** 保持 INT8 QK、tilewise E4M3 V 和在线最大值更新。对 H7×73397 的 BF16 合成输入，每头取 128 个 query，以 FP32 math SDPA 为参考。近似模拟筛选 36 组仿射参数（含现有系数），seed 1729 和 2026 上均由现有参数取得最低误差，分别为 4.2541% 和 4.2279%。模拟用于选方向，不用于推断 CUDA 性能或位型。
+
+**原生同轮实测。** 冻结 R-094 和官方 Sage v2.2.0 不变。R-097 增加两条独立实验库路线：`exp2f` 后转 E4M3 作为精度对照，以及保留 ExpCast 只将每对解码值的局部加法改为 FP16。两者不增加 MMA 次数，在线分母仍为 FP32。默认流 eager 完整调用，含准备，10 次预热、5 轮轮换，每轮 8 次取轮均值中位数。每个进程单独采集 6 次轮换 CUDA trace。
+
+| H7×73397 路线 | seed 1729 ms / 相对 L2 | seed 2026 ms / 相对 L2 | 主核 ms，两个 seed |
+|---|---:|---:|---:|
+| Sage 默认 | 82.20 / 3.9032% | 82.21 / 3.9023% | 74.14 / 74.21 |
+| 冻结 R-094 | 133.05 / 5.6270% | 132.99 / 5.6074% | 120.93 / 121.57 |
+| R-097 ExpCast | 112.26 / 4.2530% | 112.34 / 4.2254% | 101.34 / 101.29 |
+| 指数后转 E4M3 | 118.12 / 3.9212% | 118.00 / 3.8924% | 107.14 / 107.34 |
+| ExpCast + FP16 对求和 | 114.35 / 4.2530% | 114.39 / 4.2254% | 104.56 / 104.57 |
+
+**决策和边界。** 直接指数使误差接近 Sage，两组结果各有一组误差略低或略高于 Sage，不能声称稳定超越；相对 ExpCast 慢约 5%，仅作诊断。FP16 局部加法没有实质精度收益，且两组完整调用都慢约 1.8%。性能变化出现在主核测量中，不将独立 CUDA trace 与 event 时序相减。保留原 ExpCast 和 R-097 实验基线，两个探针均不启用默认派发。H2×257 BF16 尾块五路线输出有限，默认 VC 专项 19 项通过，Ruff、py_compile 和 diff 检查通过。结果不外推模型质量。
+
+**复现。** `tools/sweep_vc_expcast_sm89.py` 复现双 seed 筛选；`tools/benchmark_vc_int8qk_sm89.py --prob-ablation --seed 1729 --shape 7x73397` 配合官方源码、冻结库和候选输出路径复现原生对照，改用 `--seed 2026` 获得独立输入。原始数据位于 `build/xqt-vc-attention/r099-expcast-grid.json`、`r099-prob.json`、`r099-prob-seed2026.json`，回归日志为 `r099-regression.log`。
+
+## R-100 · Q64/Q128 查询 CTA 宽度消融（SM89）
+
+**设计与方法。** R-097 的 INT8 QK、ExpCast、tilewise E4M3 V、K32 和每 warp 16 个 query 保持不变。隔离构建将 attention 从 4 warp/Q64 改为 8 warp/Q128，KV stage 由 CTA 协同加载，每 warp 概率缓冲独立，量化准备仍用 128 线程。RTX 4070 Ti SUPER 同轮比较冻结 R-094 和官方 Sage v2.2.0。BF16、非因果、seed 1729、默认流 eager CUDA events、含准备、10 次预热、5 轮轮换，长形状每轮 8 次，小形状 30 次。每头抽 128 个 query 对照全部 KV 的 FP32 SDPA，独立 trace 采集主核耗时。
+
+| H×S | Sage ms | R-094 ms | Q64 ms | Q128 ms |
+|---|---:|---:|---:|---:|
+| 2×257 | 0.0831 | 0.0615 | 0.0536 | 0.0560 |
+| 8×8192 | 1.3540 | 2.1146 | 1.8387 | 2.4346 |
+| 8×32769 | 19.5680 | 30.7685 | 25.8377 | 33.6417 |
+| 7×73397 首测 | 83.7544 | 134.7557 | 113.8181 | 145.7622 |
+| 7×73397 独立复测 | 82.1782 | 133.2445 | 112.2964 | 141.9688 |
+
+**归因与取舍。** 73K Q128 两轮慢 28.1%/26.4%，主核由 Q64 的 102.27/101.03 ms 增至 132.60/130.90 ms。两者相对 L2 同为 4.2530%，Sage 为 3.9032%，R-094 为 5.6270%。`cuobjdump` 显示所测 BF16 MatrixV 特化均 167 registers/thread，stack 和 local 为 0，共享内存分别为 18944/20992 bytes。仅按寄存器和 warp 粒度计算，Q64 最多 3 CTA、12 warp/SM，Q128 最多 1 CTA、8 warp/SM。这是静态上限，不是实测 occupancy，也不能单独解释全部差距。拒绝当前 Q128 实现，不改默认派发。后续更宽 tile 实验需先降低每线程 live state 或改变 CTA 内工作分配，再用实测验证资源和延迟。
+
+**正确性及复现。** Q64/Q128 五组完整输出逐 16-bit 位型一致，含矩形 GQA 尾块、因果 GQA、smooth-V、8K 和 73K。默认构建与冻结 R-094 的八组比较逐位一致，默认专项 pytest 19 项通过。使用 `tools/benchmark_vc_int8qk_sm89.py --q128-ablation` 及既有位置参数复现。原始完整调用、误差和 CUDA trace 在 `build/xqt-vc-attention/r100-q128.json`、`r100-q128-repeat.json`，资源和位型结果在同目录 `r100-q64-resources.log`、`r100-q128-resources.log`、`r100-bitwise.json`、`r100-default-bitwise.json`。结果仅覆盖所测合成输入。
+
+## R-101 · 官方 Sage 与 VC R-097 的同形状 Nsight Compute 对照
+
+**设置。** RTX 4070 Ti SUPER（66 SM），NCU 2025.4，PyTorch `2.14.0+cu130`，H7×73397 BF16 非因果、head dim 128、seed 1729。对官方 Sage v2.2.0 默认 CUDA 路径和 R-097 同策略 Q64 实验库分别捕获一个 attention 主核，每路独立进程，`--clock-control base --cache-control all --launch-count 1`，启用 SpeedOfLight、LaunchStats、Occupancy、SchedulerStats、WarpStateStats、ComputeWorkloadAnalysis。Sage 两个动态库哈希与 R-095 相符；VC 实验库 SHA-256 为 `8a076e59cd87b90f1654175ca7aa0a78c59d2f91dfbcb9b2479ff727ab09aee9`。NCU replay 的时长仅用于本次 profile 对照，不替代无 profiler 的完整调用时序。
+
+| NCU 主核指标 | Sage 默认 | VC INT8 QK + ExpCast |
+|---|---:|---:|
+| CTA 数 / 每 CTA 线程 | 4,018 / 128 | 8,029 / 128 |
+| 寄存器 / 线程 | 255 | 167 |
+| Achieved active warps / SM | 7.96 | 11.93 |
+| Eligible warps / scheduler | 0.49 | 0.92 |
+| Issue slots busy | 32.62% | 52.95% |
+| Tensor 管线利用率（elapsed cycles） | 70.7% | 52.6% |
+| DRAM / L2 throughput（占各自峰值） | 1.58% / 28.83% | 1.29% / 42.60% |
+| NCU 主核时长 | 96.58 ms | 131.95 ms |
+
+**归因。** Sage 在较低的驻留与总体 issue 活跃度下仍更快，Tensor 管线利用率也更高。仅用 occupancy 或寄存器数不能解释差距。DRAM 峰值利用率低，不支持把 DRAM 带宽饱和当作首要解释。两条路线 CTA 分工和累加算法不同，不能用管线利用率换算某个具体改动的收益。后续速度消融优先针对每个输出所需的非 MMA 指令和 KV 循环成本，按相同形状采集指令计数和 Tensor 管线指标；不直接重试 R-100 的八 warp Q128。
+
+**论文联系与精度实验。** [SageAttention2（ICML 2025）](https://arxiv.org/abs/2411.10958v7) 的 per-thread INT4、平滑和两级 PV 累加是设计参考，不等同于本机官方默认的 INT8 路径。下一项精度消融可独立引入跨序列 K 去均值，保持 Q/K 量化粒度、ExpCast 和 PV 不变：同一 query 所有 key 的 score 被减去相同常数，精确 softmax 不变，有限精度下的差异需实测。应覆盖高斯对照与具有明确每通道偏移的输入，后者验证机制、不作为主基准替代。速度和精度最终仍需同轮全调用与 FP32 SDPA 双胜。
+
+**复现。** `tools/profile_vc_attention_sm89_ncu.py` 只发射指定库的完整调用，外部 NCU 用 `regex:qk_int_sv_f8_attn_kernel` 或 `regex:::attention<` 匹配主核。`build/xqt-vc-attention/r101-ncu-sage.ncu-rep`、`r101-ncu-vc.ncu-rep` 与对应 details/log 保存本次配置和证据。Ruff 和 diff 检查通过；本轮未改 kernel。
+
+## R-102 · 官方 Sage 对照的多长度基线（SM89）
+
+**方法。** 沿用官方 Sage v2.2.0、冻结 R-094 和 R-097 INT8 QK + ExpCast Q64，同一 RTX 4070 Ti SUPER，两个独立进程分别使用 seed 1729、2026。BF16 非因果，head dim 128，按 R-097 方法测含准备的完整调用，并将每头 128 个等距 query 对照保留全部 KV 的 FP32 math SDPA。对齐形状和 `+1` 尾块分别报告。下表倍率为 Sage 延迟 / R-097 延迟，大于 1 表示 R-097 快；误差为相对 L2，斜线两侧按两组 seed 顺序列出。
+
+| H×S | R-097 速度倍率 | Sage 误差 | R-097 误差 |
+|---|---:|---:|---:|
+| 8×256 | 1.591 / 1.551 | 3.623% / 3.620% | 3.903% / 3.961% |
+| 8×257 | 1.617 / 1.464 | 3.585% / 3.622% | 3.886% / 3.951% |
+| 8×1024 | 1.593 / 1.604 | 3.690% / 3.662% | 4.059% / 4.003% |
+| 8×1025 | 1.416 / 1.346 | 3.672% / 3.651% | 4.049% / 3.988% |
+| 8×4096 | 0.851 / 0.857 | 3.855% / 3.798% | 4.236% / 4.151% |
+| 8×4097 | 0.900 / 0.916 | 3.857% / 3.801% | 4.192% / 4.142% |
+| 8×8192 | 0.772 / 0.776 | 3.868% / 3.875% | 4.200% / 4.212% |
+| 8×8193 | 0.795 / 0.792 | 3.859% / 3.865% | 4.189% / 4.234% |
+| 8×16384 | 0.739 / 0.749 | 3.875% / 3.853% | 4.229% / 4.262% |
+| 8×16385 | 0.766 / 0.768 | 3.879% / 3.848% | 4.220% / 4.239% |
+| 8×32768 | 0.721 / 0.720 | 3.873% / 3.874% | 4.261% / 4.202% |
+| 8×32769 | 0.762 / 0.764 | 3.880% / 3.872% | 4.245% / 4.217% |
+| 7×73397 | 0.734 / 0.732 | 3.903% / 3.902% | 4.253% / 4.225% |
+
+**结论与验收。** 两组 seed 均为 4/13 速度胜、0/13 精度胜、0/13 双胜。短形状已有速度余量，先验证保留 ExpCast 的精度改动是否能用掉部分余量并实现双胜。所测 4K–73K 形状两个指标均需继续改善，使用 NCU 和受控主核消融定位结构性开销。允许按形状派发，每个形状独立验收，不用几何平均掩盖失败点。1025 与 4096 之间未测，不把二者当作精确派发阈值。结论仅适用于所测 BF16 合成稠密自注意力，暂不外推因果、GQA 或模型质量。本轮未改 kernel 与派发。
+
+**证据。** `build/xqt-vc-attention/r102-lengths-1729.json` 与 `r102-lengths-2026.json` 保存 13 个形状的逐轮延迟、三路线误差、库哈希和长形状 trace。使用 `tools/benchmark_vc_int8qk_sm89.py` 的重复 `--shape` 参数与 `--seed` 复现。
+
+## R-103 · INT8 QK 的跨序列 K 去均值消融（SM89）
+
+**设计。** 新增基准专用 `--center-k-ablation`，同轮对比官方 Sage、冻结 R-094、R-097 和使用同一 R-097 库的去均值路线。后一条在每次调用内执行 `k - k.mean(dim=2, keepdim=True)`，中间结果为 BF16，全额计入完整调用。不改 CUDA kernel、量化粒度、ExpCast、PV 或默认派发。给所有 key 减去相同通道向量在精确 softmax 中只改变每行的常数项，但 BF16 舍入和 INT8 量化仍可能改变误差。`--key-offset` 加的是跨 token 恒定的 BF16 通道斜坡 [-2, 2]，不计入调用，并对四路及 FP32 SDPA 使用同一偏移后输入。该分布用于机制验证，不替换标准高斯基准。
+
+**结果。** H8×256、257、1024、1025、4097、8192、32769 和 H7×73397。两组 seed 1729/2026，各自独立进程，沿用 R-102 的完整调用计时和 FP32 SDPA 采样。高斯 16 例中，去均值相对原 R-097 的误差变化绝对值不超过 0.019 个百分点，改善仅 6/16，且 16/16 仍高于 Sage。带偏移 16/16 的相对 L2 误差下降约 0.050–0.091 个百分点，但 16/16 仍高于 Sage。两种分布下，去均值路线仅在四类短形状保持速度优势，双胜 0/32。高斯短形状相对原 R-097 增加约 21%–40% 完整调用延迟，73K 增加约 0.4%–0.9%；这些是同轮总延迟差，不是准备 kernel 的独立计时。
+
+| 73K 分布与 seed | Sage 相对 L2 | R-097 相对 L2 | 去均值相对 L2 | Sage 延迟 / 去均值延迟 |
+|---|---:|---:|---:|---:|
+| 高斯 1729 | 3.9032% | 4.2530% | 4.2569% | 0.727× |
+| 高斯 2026 | 3.9023% | 4.2254% | 4.2383% | 0.725× |
+| 偏移 1729 | 3.9033% | 4.3178% | 4.2551% | 0.724× |
+| 偏移 2026 | 3.9095% | 4.2929% | 4.2395% | 0.728× |
+
+**取舍与复现。** 当前证据支持 K 去均值缓解恒定通道偏移，但不支持用它补齐普通高斯输入的精度差距。暂不做原生融合或切换默认路径。短序列精度优先检验 V 或概率的量化误差，中长序列速度按 R-101 继续分解。`tools/benchmark_vc_int8qk_sm89.py --center-k-ablation` 复现实验，叠加 `--key-offset` 复现偏移。`build/xqt-vc-attention/r103-center-{gaussian,offset}-{1729,2026}.json` 保存全部逐形状结果和主核 trace。所有被测输出通过有限值和 benchmark 误差阈值检查。
+
+## R-104 · H7×73397 NCU 动态指令计数
+
+**方法。** 复用 R-101 同机、同 seed、同形状和同二进制。用 NCU `--metrics` 捕获单次主核的 `smsp__inst_executed.sum` 和各 `smsp__inst_executed_pipe_*.sum`，同样使用 base 时钟与 cache flush。VC 再独立采集 `SourceCounters` 并按 SASS 操作码汇总。profile replay 不替代完整调用计时。
+
+| 动态指令，十亿条 | Sage | VC | VC / Sage |
+|---|---:|---:|---:|
+| 总计 | 17.407 | 37.964 | 2.18× |
+| Tensor | 2.360 | 2.358 | 1.00× |
+| LSU | 1.201 | 5.013 | 4.17× |
+| FMA 管线 | 7.437 | 18.866 | 2.54× |
+| ALU | 3.937 | 9.736 | 2.47× |
+| XU | 1.254 | 0.148 | 0.12× |
+
+**分析。** 两路线的 Tensor 指令数接近，主要差异在非 Tensor 工作。VC 的 SASS 动态计数中 `FMUL` 6.485B、`FFMA` 6.041B、`LDS` 2.579B、`LDSM` 0.663B、`STS` 0.589B；SASS 汇总的总数与独立绝对计数相符（差 6,851 条，低于 0.0001%）。管线或操作码汇总不能给出任一源码块的耗时。可检验的源码候选包括：tilewise V 的 PV epilogue 对全部分子片段执行 `result * fix`，以及概率 bridge 和 K/V fragment 的 shared 访问。Sage 的 K64、warp 分工与两级累加不同，不能把所有差额归给 tile 大小。下一项隔离实验保留 V scale 与 ExpCast，检查是否能在在线最大值不变时省去输出重缩放，并用位型、动态计数和完整调用共同验收；之后再用逐 PC 指令计数区分 QK shared loads 与 PV 概率桥的成本。本轮未改 kernel 或派发。
+
+**证据。** `build/xqt-vc-attention/r104-count-{sage,vc}.{csv,ncu-rep}` 和 `r104-vc-source.{csv,ncu-rep}`。用 `tools/profile_vc_attention_sm89_ncu.py` 及 R-101 的形状、匹配器和二进制复现。
+
+## R-105 · MatrixV 省略单位 PV 重缩放（SM89）
+
+**探针。** 在 R-097 的 MatrixV 非 mask 稳态 tile 中，用 warp 投票检查全部 `fix0/fix1` 是否为 1；若是，PV epilogue 直接以旧分子作为 FMA 的加数，否则保持原乘法和 FMA。masked tile、量化准备、ExpCast、tilewise V scale 和 Tensor MMA 语义不变。独立编译库启用 `XQT_VC_SKIP_PV_RESCALE`，默认禁用。
+
+| 形状 | Seed | Sage / R-097 / 探针完整调用 ms | Sage / 探针相对 L2 |
+|---|---:|---:|---:|
+| 8×257 | 1729 | 0.0926 / 0.0578 / 0.0627 | 3.5849% / 3.8862% |
+| 8×257 | 2026 | 0.0906 / 0.0571 / 0.0646 | 3.6222% / 3.9510% |
+| 8×32769 | 1729 | 19.826 / 26.183 / 25.631 | 3.8801% / 4.2454% |
+| 8×32769 | 2026 | 20.031 / 26.366 / 25.831 | 3.8724% / 4.2166% |
+| 7×73397 | 1729 | 82.856 / 113.313 / 110.135 | 3.9032% / 4.2530% |
+| 7×73397 | 2026 | 83.100 / 113.865 / 110.674 | 3.9023% / 4.2254% |
+
+**归因与取舍。** 长形状两组 seed 的完整调用分别降低约 2.0–2.1%（32K 尾块）和 2.8%（73K）；独立 CUDA trace 中的主核计时方向一致。73K NCU base clock、cache flush 条件下，动态总指令从 37.964B 降至 34.317B（-9.6%），FMA 管线指令从 18.866B 降至 14.035B（-25.6%），单主核 profile 时间由 130.72 降至 126.26 ms。指令减少不等于等比例缩短延迟。257 不进入 MatrixV 探针分支，仍测到 8.6–13.0% 的独立库计时差，未对短形状做因果归因。保留为长形状候选，不改默认派发；仍未在任何所测形状同时超过 Sage 的速度和精度。
+
+**验证与复现。** 两组 seed、三个形状的完整 BF16 输出均与同源 R-097 控制库逐位一致，默认 VC 专项 19 项通过。沿用 R-102 公平计时与 FP32 SDPA 方法，`tools/benchmark_vc_int8qk_sm89.py --skip-pv-rescale-ablation` 生成 `build/xqt-vc-attention/r105-{1729,2026}.json`。`r105-xqt_r105.ncu-rep` 和 `r105-xqt_r105_vc_skip_rescale.ncu-rep` 及其 CSV 为对照计数。下一项优先按源码位置拆解重复 shared load，不把 PV 数值相同视为精度进展。
+
+## R-106 · 操作数布局与主核搬运归因（SM89）
+
+沿用 R-104 的 H7×73397、BF16、seed 1729 和 NCU 配置，复用 R-097 SourceCounters 并对 R-105 探针重新采集。按 SASS PC 聚合 CUDA 行映射中的 `Instructions Executed`，只加地址行，不重复加源码汇总行。两库在下列位置报告相同的动态计数：
+
+| 数据路径 | 指令（亿条） | Shared wavefront（亿） |
+|---|---:|---:|
+| QK K fragment，两处标量 `LDS` | 23.588 | 23.588 |
+| PV V fragment，`LDSM.x4` | 5.894 | 23.576 |
+| ExpCast 概率桥，`STS` + `LDSM.x4` | 5.894 + 0.737 | 8.841 |
+
+这些位置的额外 shared wavefront 都是 0。QK 两处占该主核动态 `LDS` 约 91.4%，说明有大量 shared 读取指令，但不能据此判定 bank conflict，或把 V 的 `LDSM` 与 K 的 `LDS` 一比一折算为 shared 服务量。R-105 的 trace 中，量化及打包等非主核 GPU 工作约 0.92 ms/次，Sage 约 2.39 ms/次；主核中位数为 100.42 对 74.23 ms。非主核测量不含宿主开销，不从完整调用时序中相减。结合 R-101 的低 DRAM 峰值利用率，长序列优先解决主核内加载的指令数与复用，不把全局打包准备或 DRAM 饱和视为首因。
+
+**下一步。** 优先验证 INT8 K 当前两个 32-bit 操作数能否使用一次对齐向量加载，同时保持每个字节对应原 MMA lane、原缩放和 tail；若只是减少指令而没减少 wavefront，仍需以无 profiler 的完整调用计时验收。R-094 旧 K 矩阵打包已退化，不直接重复旧布局。本轮没有修改内核、派发或精度。
+
+**证据。** `build/xqt-vc-attention/r106-vc-mapped.csv`（R-097 历史行号）、`r106-r105-source.ncu-rep`、`r106-r105-mapped.csv`（当前行号）和 `r105-1729.json`。
+
+## R-107 · INT8 K 字对打包与 64-bit shared load（SM89）
+
+**设计。** 在 R-105 MatrixV 上仅切换 K 布局。K 量化将每个 lane 的两个 32-bit B 操作数交错相邻存放；16-byte `cp.async` 仍原样搬运，shared swizzle 以 8 字为单位，QK 用一次 `ld.shared.v2.b32` 取代两次标量加载。Q、V、缩放、MMA 顺序、ExpCast 和 PV 不变。该布局只用于原 BF16 非因果、无 V 平滑、Q/KV ≥32768 且 KV 非整 32 的 MatrixV 路径；默认关闭。
+
+| H×S | Seed | Sage / R-105 / R-107 完整调用 ms |
+|---|---:|---:|
+| 8×257 | 1729 | 0.0973 / 0.0578 / 0.0607 |
+| 8×257 | 2026 | 0.0995 / 0.0536 / 0.0574 |
+| 8×32768 | 1729 | 19.824 / 27.561 / 27.583 |
+| 8×32768 | 2026 | 20.045 / 27.766 / 27.904 |
+| 8×32769 | 1729 | 19.993 / 25.666 / 25.233 |
+| 8×32769 | 2026 | 20.111 / 25.895 / 25.359 |
+| 7×73397 | 1729 | 82.849 / 109.945 / 108.082 |
+| 7×73397 | 2026 | 83.144 / 110.847 / 108.510 |
+
+**归因。** 同轮完整调用含打包，32K 尾块降 1.7%–2.1%，73K 降 1.7%–2.1%；独立 CUDA trace 主核方向一致。73K 同配置 NCU 总动态指令由 34.317B 降到 32.328B（-5.8%），LSU 由 5.013B 降到 3.834B（-23.5%），差额对应每对合并一条加载。Shared-load wavefront 5.032B→5.036B（+0.09%），没有证据表明共享内存服务量减少。257 和 32768 未走新布局，不将其独立构建差异解释为新布局效果。
+
+**验证与决策。** 穷举核对 K tile 的 1024 个 word 索引，双 seed 四形状的全输出与 R-105 逐位一致，默认 VC pytest 19 项通过。73K 探针相对 L2 为 4.2530%/4.2254%，Sage 为 3.9032%/3.9023%，无新增双胜。保留为长序列候选，不改默认派发。下一项长序列速度实验优先测试减少 K/V 重复服务，而非仅压缩加载条数。通过 `tools/benchmark_vc_int8qk_sm89.py --pair-k-ablation` 复现；证据位于 `build/xqt-vc-attention/r107-{1729,2026}.json` 与 `r107-vc_{skip_rescale,pair_k}.ncu-rep`。
+
+## R-108 · 短序列 V 与概率误差原生对照（SM89）
+
+RTX 4070 Ti SUPER，同轮对照官方 v2.2.0 默认、冻结 R-094、R-097 和 R-098/R-099 的既有探针。H8×{256,257,1024,1025,2048,2049,4096,4097} BF16、非因果、D128，seed 1729/2026。沿用 R-102 完整调用和 FP32 SDPA 验收。下表为 16 个形状与种子组合；误差差值为相对 L2 百分点。
+
+| 路线 | 对 Sage 速度胜 | 对 Sage 精度胜 / 双胜 | 相对 R-097 误差差值 |
+|---|---:|---:|---:|
+| 冻结 R-094 | 10/16 | 0/16 / 0/16 | +1.327 至 +1.412 |
+| R-097 | 10/16 | 0/16 / 0/16 | 0 |
+| 逐通道 V，循环缩放 | 8/16 | 0/16 / 0/16 | -0.069 至 +0.022 |
+| 逐通道 V，输出缩放、直接累加 | 10/16 | 0/16 / 0/16 | -0.069 至 +0.023 |
+| 逐通道 V，输出缩放、独立 FP32 加 | 10/16 | 0/16 / 0/16 | -0.069 至 +0.022 |
+| `exp2f` 到 E4M3，仅诊断 | 10/16 | 0/16 / 0/16 | -0.343 至 -0.269 |
+| ExpCast + FP16 pair sum | 11/16 | 0/16 / 0/16 | 绝对值 <0.00007 |
+
+R-097 与直接指数在 256、257、1024、1025、2049 均两组种子速度胜；2048、4096、4097 均两组种子速度负。2048 和 2049 表现不同，不按长度假设单调派发边界。直接指数仍比 Sage 多 0.00015–0.07272 个百分点，最小差值只表示接近，且该路线不保留 ExpCast。与 R-099 的 73K 对照方向一致，短形状更值得优化 ExpCast 编码近似；不把逐通道 V 或半精度 pair sum 当作主精度方案。后续优先离线筛选非单一仿射的低成本校正，通过后再做原生 A/B；不重复 R-099 已否决的全局仿射网格。无内核或派发改动。
+
+**复现。** `tools/benchmark_vc_int8qk_sm89.py --pv-ablation --prob-ablation`，使用上述形状和种子。`build/xqt-vc-attention/r108-short-{1729,2026}.json` 包含逐形状完整调用、误差和二进制哈希。
+
+## R-109 · ExpCast 指数区间二次校正筛选（SM89）
+
+**公式与方法。** 保留 ExpCast 的 FP8 编码近似：令 `x = log2(e) * delta`、`f = x - floor(x)`，以 `8*x + bias - curvature*f*(1-f)` 替代单一仿射，再四舍五入并夹到 E4M3 有限非负编码。模拟将 `x` 下限设为 -16，使掩码对应编码 0。筛选九组 `bias ∈ {119.85,120,120.15}`、`curvature ∈ {1.5,2,2.5}`，原仿射和直接指数转 E4M3 作对照。用 R-099 的 sampled FP32 SDPA 和模拟 INT8 QK、E4M3 V；模拟不复现所有 CUDA 舍入与累加细节，不做速度判断。
+
+**结果。** R-108 的八个短中形状加 H7×73397，使用 seed 1729/2026。固定 `bias=120, curvature=2.5` 在 18/18 组低于原仿射，误差下降 0.268–0.333 个百分点，与模拟直接指数的误差差值为 -0.00363 至 +0.01367 个百分点。保持参数不变，在 H8×257、1025、8193 和 H7×73397 的 seed 31337/4242 留出集复验，8/8 改善，下降 0.280–0.334 个百分点。H7×73397 留出结果由 4.2607%/4.2525% 降至 3.9282%/3.9187%。不以模拟误差与原生 Sage 误差跨口径判胜。
+
+**下一步。** 保留固定参数进入独立 CUDA 探针，检查 FP16 subnormal 填码路径、掩码零编码与在线缩放；先做短序列的同进程原生延迟、精度对照，有收益再测长形状并用 NCU 检查多出的指令。未改 CUDA 内核或默认派发。
+
+**复现。** `tools/sweep_vc_expcast_sm89.py --piecewise --shape 8x257`，使用 `--seed` 重复指定留出种子。原始结果 `build/xqt-vc-attention/r109-piecewise-*.json` 与 `r109-holdout-*.json`；原仿射模式 smoke 也通过。
+
+## R-110 · ExpCast 二次校正原生 CUDA 对照（SM89）
+
+用独立 `XQT_VC_PROB_MODE=3` 库验证 R-109 固定参数 `bias=120, curvature=2.5`。复用 FP16 subnormal 填码，`x` 下限 -16 使掩码通过非负夹取映射为零。除编码外保留 R-097 INT8 QK、tilewise V、PV 和在线归一化；未叠加 R-105/R-107，默认模式仍为 0。RTX 4070 Ti SUPER，BF16、非因果、D128，seed 1729/2026，沿用 R-102 配对完整调用和 FP32 SDPA 相对 L2。
+
+| H×S | Sage / 校正完整调用 ms（1729） | Sage / 校正完整调用 ms（2026） | Sage / 校正相对 L2（1729） | Sage / 校正相对 L2（2026） |
+|---|---:|---:|---:|---:|
+| 8×256 | 0.0900 / 0.0562 | 0.0893 / 0.0549 | 3.6229% / 3.6260% | 3.6203% / 3.6846% |
+| 8×257 | 0.0854 / 0.0531 | 0.0815 / 0.0550 | 3.5849% / 3.6180% | 3.6222% / 3.6780% |
+| 8×1024 | 0.0938 / 0.0634 | 0.0872 / 0.0600 | 3.6899% / 3.7653% | 3.6617% / 3.7026% |
+| 8×1025 | 0.0922 / 0.0723 | 0.0919 / 0.0705 | 3.6723% / 3.7480% | 3.6508% / 3.6941% |
+| 8×2048 | 0.1415 / 0.1513 | 0.1394 / 0.1574 | 3.7419% / 3.7792% | 3.7092% / 3.7274% |
+| 8×2049 | 0.1699 / 0.1541 | 0.1702 / 0.1561 | 3.7382% / 3.7914% | 3.7268% / 3.7359% |
+| 8×8193 | 1.3773 / 1.9146 | 1.3870 / 1.9382 | 3.8590% / 3.8547% | 3.8647% / 3.9030% |
+| 7×73397 | 78.080 / 119.412 | 78.342 / 119.719 | 3.9032% / 3.9281% | 3.9023% / 3.8940% |
+
+**归因与取舍。** 相对原 ExpCast 16/16 改善，降 0.268–0.335 个百分点；对 Sage 速度胜 10/16、精度胜 2/16、双胜 0/16。73K 相对同轮原 ExpCast 的 106.982/107.448 ms 增加 11.4–11.6%，也慢于直接指数对照的 112.567/112.965 ms。相同 base clock、cache flush 的独立 NCU 对照，动态指令 37.964B→47.394B（+24.8%），主核 profile 116.37→130.13 ms。将其保留为精度探针，不采纳为长序列默认；下一步短形状可先用独立消融验证修正 ExpCast 后剩余的 V 量化误差，长形状仍需更低成本的编码和独立的结构加速。
+
+**验证与复现。** 全部受测输出通过 benchmark 的有限值与阈值检查，默认 VC 专项 19 项通过。`tools/benchmark_vc_int8qk_sm89.py --prob-ablation` 复现四种概率路径及官方 Sage、冻结 R-094 对照。逐形状结果在 `build/xqt-vc-attention/r110-{1729,2026}.json`，73K 计数在 `r110-xqt_r110.ncu-rep` 与 `r110-xqt_r110_vc_expcast_piecewise.ncu-rep`。
+
+## R-111 · 二次 ExpCast 与逐通道 V 的配对组合（SM89）
+
+**方法。** 复用原生编译选项，仅新增基准入口 `--piecewise-v-ablation`。官方 Sage、冻结 R-094、R-097，以及原/二次 ExpCast 与 tilewise/逐通道 V 的配对组合在同进程轮换。逐通道 V 同时测循环内缩放与输出端缩放加独立 FP32 累加，不混入直接累加。RTX 4070 Ti SUPER，R-102 的 BF16 非因果 D128、含准备完整调用和 sampled FP32 SDPA 相对 L2。首测 H8×{256,257,1024,1025,2048,2049,4096,4097,8193}，seed 1729/2026。
+
+| 路线 | 首测速度胜 /18 | 首测精度胜 /18 | 首测双胜 /18 |
+|---|---:|---:|---:|
+| 仅二次 ExpCast | 10 | 1 | 0 |
+| 二次 ExpCast + 逐通道 V，循环内缩放 | 7 | 5 | 2 |
+| 二次 ExpCast + 逐通道 V，输出端缩放 | 10 | 5 | 3 |
+
+输出端缩放组合首测双胜出现在 256 的两组种子以及 2049 的 seed 2026。相对仅二次 ExpCast，组合的误差变化为 -0.069 至 +0.023 个百分点，非普遍收益。
+
+**独立复测。** 对 256、257、2049 重新运行原两个种子并加入 27182、31337、31415、4242。输出端缩放组合在三种形状各自速度胜 6/6，双胜分别 3/6、2/6、2/6。256 的完整调用为 0.0646–0.0671 ms，对应同轮 Sage 0.0855–0.0964 ms；其误差差值为 -0.0126 至 +0.0263 个百分点。原种子双胜可复现，但新增种子表明优势不稳定。未改 CUDA 或默认派发，不把该组合视为形状级稳定胜出。
+
+**证据。** `build/xqt-vc-attention/r111-{1729,2026}.json` 及 `r111-confirm-*.json` 保存全部形状、种子、延迟、误差和实际库哈希；Ruff 检查通过。
+
+## R-112 · 二次 ExpCast 路线的 INT8 Q/K 缩放粒度筛选（SM89）
+
+**方法。** 固定 R-111 的二次 ExpCast 和逐通道 E4M3 V，分别将 Q、K 或两者的 INT8 缩放从 32 token 改为逐 token。额外保留不量化 Q/K 的误差参照。对 H8×256、257、2049 复用 R-111 的六个种子和 FP32 SDPA 采样。模拟用反量化后的 FP32 matmul 和按最终行峰值合并的概率，不模拟所有 CUDA 舍入或调度；原粒度模拟相对 L2 与 R-111 原生输出误差的最大绝对差为 0.0046 个百分点。
+
+| Q/K 粒度 | 改善用例 | 相对原粒度的误差变化（百分点） |
+|---|---:|---:|
+| 逐 token Q、原 K | 18/18 | -0.0493 至 -0.0279 |
+| 原 Q、逐 token K | 18/18 | -0.0635 至 -0.0203 |
+| 逐 token Q 和 K | 18/18 | -0.1086 至 -0.0753 |
+| 不量化 Q/K，仅作为参照 | 18/18 | -0.2235 至 -0.1858 |
+
+**取舍。** 模拟的双逐 token 候选比对应原生 Sage 误差低 0.0470–0.1181 个百分点，只作为筛选余量，不算原生胜利。单改 Q 和单改 K 各有一例模拟误差仍高于 Sage。下一轮先隔离逐 token Q，按行预载缩放并计入准备延迟；取得原生对照后再验证逐 key 缩放的 KV 循环成本。本轮没有修改 CUDA、默认派发或声称速度收益。
+
+**复现。** `tools/sweep_vc_qk_granularity_sm89.py` 使用重复 `--shape` 和 `--seed` 参数。逐例结果为 `build/xqt-vc-attention/r112-qk-screen.json`，对应原生误差见 R-111 复测产物。
+
+## R-113 · 逐 token Q 的原生消融（SM89）
+
+`XQT_VC_TOKEN_Q=1` 用 warp 内 amax 产生逐行 INT8 缩放，Q 保留原打包布局。主核在 KV 循环前载入两个 query 行的缩放。对照 R-111 的二次 ExpCast、逐通道 E4M3 V 和输出端缩放。沿用同轮完整调用与 sampled FP32 SDPA 指标。实验库通过 `--token-q-ablation` 构建。默认专项 19 项通过。
+
+| H×S | 首测双胜（六种子） | 留出双胜（seed 7、123、987、65537） |
+|---|---:|---:|
+| 8×256 | 6/6 | 4/4 |
+| 8×257 | 6/6 | 4/4 |
+| 8×1024 | 5/6 | — |
+| 8×1025 | 5/6 | — |
+| 8×2048 | 2/6 | 1/4 |
+| 8×2049 | 5/6 | 2/4 |
+
+256/257 合并两批分别比 Sage 快 1.38–1.77×、1.28–1.55×，相对 L2 分别低 0.0063–0.0541、0.0128–0.0712 个百分点。首测 36 例相对 R-111 均改善，降幅 0.0274–0.0563 个百分点。2048 留出组唯一速度胜约 0.06%，接近计时波动。257 的 NCU 单核动态指令由 977,608 到 983,240（+0.58%），单次 profile 延迟 15.97 到 15.78 µs。指令计数只反映主核，完整调用计入逐行量化。适用证据限 H8、BF16、D128、非因果 Gaussian。逐 token Q 为显式实验配置。
+
+**证据。** `build/xqt-vc-attention/r113-*.json`、`r113-*.ncu-rep`、`r113-regression.log`。
+
+## R-114 · 逐 token K 与逐 token Q/K 原生对照（SM89）
+
+逐 token K 复用 R-113 的 warp 内 INT8 缩放。KV 循环直接从全局 scale 数组读取当前 lane 的两个 K 缩放，应用于 INT32 点积。二次 ExpCast、逐通道 V 和输出端缩放沿用 R-111。`--token-k-ablation` 在同一进程对照 tile Q/K、仅逐 token Q、仅逐 token K、双逐 token Q/K、官方 Sage v2.2.0 和冻结 R-094。默认 VC 专项 19 项通过。
+
+| H×S | Q/K 速度胜 | Q/K 精度胜 | Q/K 双胜 | 留出双胜 |
+|---|---:|---:|---:|---:|
+| 8×256 | 10/10 | 10/10 | 10/10 | — |
+| 8×257 | 10/10 | 10/10 | 10/10 | — |
+| 8×1024 | 10/10 | 10/10 | 10/10 | 4/4 |
+| 8×1025 | 10/10 | 10/10 | 10/10 | 4/4 |
+| 8×2048 | 1/10 | 10/10 | 1/10 | — |
+| 8×2049 | 7/10 | 10/10 | 7/10 | 4/4 |
+| 8×4096 | 0/10 | 10/10 | 0/10 | — |
+| 8×4097 | 0/10 | 10/10 | 0/10 | — |
+| 8×8193 | — | — | — | 0/4 |
+| 8×16385 | — | — | — | 0/4 |
+
+首测沿用 R-113 的 10 个种子。留出种子为 17、93、811、4099，其中 8193 和 16385 的两组形状均 4/4 精度胜、0/4 速度胜。合并批次，1024 和 1025 的完整调用相对 Sage 分别快 1.24–1.58× 和 1.21–1.43×。2048 唯一速度胜约 0.15%。2049 速度比为 0.97–1.11×，仍不足以确认稳定速度优势。
+
+与只改 Q 的同轮控制相比，加入逐 token K 使首测 80 组相对 L2 降低 0.027–0.063 个百分点。2049 的 NCU 主核总动态指令 47.116M→48.593M（+3.14%），LSU 指令 6.440M→6.910M（+7.29%），profile 时长 160.35→170.91 µs。逐 token K 保持显式实验选项。证据限 RTX 4070 Ti SUPER 上 BF16、D128、非因果高斯输入。复现数据在 `build/xqt-vc-attention/r114-*.json` 和 `r114-*.ncu-rep`。
+
+**73K。** H7×73397 两个种子的逐 token Q/K 相对 L2 为 3.8629%/3.8490%，低于 Sage 的 3.9032%/3.9023%。完整调用为 123.95/123.99 ms，慢于 Sage 的 83.23/83.68 ms。仅逐 token Q 为 121.44/121.94 ms。两种新增粒度和二次 ExpCast 的组合在全部 102 组测量中精度胜。4096 以上的所有受测形状均仍需缩短主核耗时。独立 CUDA trace 的 73K 主核为 111.59/121.87 ms，Sage 为 75.53/82.01 ms；候选的其他 GPU kernels 合计 1.39/1.47 ms，同轮 Sage 为 2.30/2.44 ms。完整调用需要再降约 33% 才达到同轮 Sage，准备开销低于这一差距。
+
+## R-115 · 在逐 token Q/K 精度路径上复测加载与单位缩放（SM89）
+
+保持 R-114 的 Q/K 量化、二次 ExpCast 和逐通道 V，使用 `--token-qk-transport-ablation` 对照 MatrixV 的两个独立开关。K 字对布局复用 R-107。单位缩放分支将输出端缩放路线的 `fmaf(out, fix, pv)` 在所有 warp lane 的 `fix` 都为 1 时替换为 `out + pv`。H8×257、H8×32768 是分支禁用对照，H8×32769、H7×73397 使用 MatrixV。两个种子共 24 次完整输出比对全部逐位相同。默认专项 19 项通过。
+
+| 73K 路线 | 双种子完整调用 ms | NCU 动态指令 B | NCU LSU 指令 B | 每线程寄存器 | NCU 主核 ms |
+|---|---:|---:|---:|---:|---:|
+| Sage 官方默认 | 83.16–83.31 | — | — | — | — |
+| R-114 同轮对照 | 123.62–124.27 | 43.865 | 5.456 | 168 | 138.23 |
+| 仅跳过单位缩放 | 124.80–124.86 | 45.049 | 5.456 | 157 | 142.28 |
+| 仅 K 字对布局 | 136.26–136.64 | 41.950 | 4.277 | 169 | 160.23 |
+| 两项同时启用 | 122.25–122.70 | 42.913 | 4.277 | 160 | 135.84 |
+
+两项组合使 73K 完整调用降低 1.1%–1.3%，32K 尾块降低 0.7%–2.3%。单独 K 字对加载的 LSU 指令减少且延迟增加，说明该精度路线的动态指令数不足以预测调度成本。单位缩放分支在原有 FMA 已合并输出缩放的情况下增加总指令，编译寄存器数同时下降。两项组合的 73K 精度优势保持且仍有约 39 ms 的速度差距。保留实验配置。数据在 `build/xqt-vc-attention/r115-{1729,2026}.json` 和 `r115-*.ncu-rep`。
+
+同配置独立 NCU 对照在 H7×73397 记录 Sage 与两项组合 VC 的总指令 17.407B / 42.913B、FMA 7.437B / 21.595B、ALU 3.937B / 10.845B、LSU 1.201B / 4.277B、tensor 2.360B / 2.358B。FMA 和 ALU 合计差 21.066B，占总指令差的约 83%。管线计数为后续源码定位依据，不能直接解释耗时占比。报告为 `r115-pipes-{sage,vc}.ncu-rep`。
+
+## R-116 · 精度路线的 73K 源码级指令计数（SM89）
+
+固定 R-115 的组合库和 H7×73397。NCU SourceCounters 按 SASS PC 去重并汇总到源码，动态指令 42.912922B，与独立管线计数相差 8,229 条。二次 ExpCast 的指数输入夹取、区间小数提取和二次表达式三行合计 10.684B（约 24.9%），另有减行最大值、FP16 填码及字节打包。PV 输出更新四行合计 4.860B。K 字对布局的向量加载位置为 1.179B 指令。行级计数受编译调度和内联映射影响。下一项优先评估以半精度向量计算指数区间校正的近似误差，再用 CUDA A/B 验证打包收益。证据为 `build/xqt-vc-attention/r116-vc-source.ncu-rep` 和 `r116-vc-mapped.csv`。
+
+## R-117 · half2 二次 ExpCast 原生对照（SM89）
+
+`--half2-expcast-ablation` 固定 R-115 两项组合，仅对照 FP32 和 half2 计算二次编码。half2 路线将两个指数区间成对计算，沿用 E4M3 填码。BF16 非因果 D128，seed 1729/2026。半精度路线在 257 和 1025 两个形状各双胜 2/2，2048、2049、4097、8193、73397 各精度胜 2/2、速度胜 0/2。相对同轮 FP32 编码，14 组误差增加 0.0056–0.0233 个百分点。
+
+73K FP32→half2 完整调用为 121.90→120.54 和 122.51→120.84 ms，官方 Sage 为 82.83/83.31 ms。half2 相对 L2 为 3.8711%/3.8670%，低于官方的 3.9032%/3.9023%。NCU 动态指令 42.913B→41.734B、FMA 指令 21.595B→20.420B，寄存器均为 160。核重放时长 139.65→137.53 ms。默认 VC 专项 19 项通过。该精度和速度取舍保持实验配置。原始结果 `build/xqt-vc-attention/r117-{1729,2026}.json` 与 `r117-{fp32,half2}.ncu-rep`。
+
+## R-118 · 在线 softmax 更新区间精度筛选（SM89）
+
+固定逐 token INT8 Q/K、逐通道 E4M3 V 和 FP32 二次 ExpCast，重用同一份分数矩阵模拟每 32、64、128 个 key 更新行峰值。末尾用负无穷补足更新区间。对 H8×{257,1025,2048,2049,4097,8193} 和 H7×73397 使用 seed 1729、2026、93、811。
+
+73K 从 32 改为 64 key 的相对 L2 最大绝对差为 0.00058 个百分点，改为 128 key 为 0.00115 个百分点。对最短的 257，64 key 增加 0.0185–0.0222 个百分点，128 key 增加 0.0425–0.0546 个百分点。4K 和 8K 尾块的 64 key 增加 0.00026–0.00298 个百分点。该消融模拟更新区间，不涉及 CUDA 寄存器、双缓冲、MMA 调度或速度。原生探针应优先验证 64 key 更新区间在长形状的精度，同时量化 score 保活与同步次数的开销。复现用 `tools/sweep_vc_qk_granularity_sm89.py --online-tile-ablation`，结果位于 `build/xqt-vc-attention/r118-online-tiles.json`。
+
+## R-119 · 双子块共享行峰值的 64-key CUDA 探针（SM89）
+
+`--online-k64-ablation` 对照 R-117 half2 路线。已进入 MatrixV 的输入中，两块完整 32-key tile 先计算 QK 再共享一个行峰值，两个 PV 仍独立执行。奇数个完整 tile 和一个掩码尾块各走原 32-key 更新。此实现先载入一对并在消费后同步，未跨对重叠预取。
+
+| H×S | 两种子 K32 完整调用 ms | 两种子 K64 完整调用 ms | Sage ms |
+|---|---:|---:|---:|
+| 8×257 | 0.0648–0.0667 | 0.0687–0.0700 | 0.0910–0.0978 |
+| 8×32769 | 28.22–28.46 | 31.96–32.29 | 19.88–19.92 |
+| 8×32801 | 28.51–28.63 | 32.26–32.38 | 19.84–20.04 |
+| 7×73397 | 121.45–121.59 | 136.72–137.14 | 83.25–83.25 |
+
+K64 在长序列上比同轮 K32 慢 12.6%–13.5%，相对 L2 最大变化为 0.00102 个百分点，六个长序列用例误差仍低于 Sage。257 没有切换在线区间。73K 的 NCU 动态指令 41.881B→37.944B，寄存器 160→191，寄存器限制的 CTA 数从 3→2，活动 warp 每 SM 子分区 2.98→2.00，发射活跃率 55.61%→42.59%。NCU 和时序都反映此实现的寄存器和预取共同变化，尚未分离因果。默认专项 19 项通过。证据 `build/xqt-vc-attention/r119-{1729,2026}.json` 及 `r119-*.ncu-rep`。
+
+## R-120 · K64 分数暂存 shared memory（SM89）
+
+`--online-k64-ablation` 加入 `vc_online_k64_park`。先计算第二个 QK 子块并将分数逐分量写入 shared，再计算第一个子块。PV 按原顺序执行。H8×257、H8×32801、H7×73397 各两个种子的输出与 R-119 K64 同轮对照逐位一致，默认专项 19 项通过。
+
+73K 从 K64 的 136.82–136.96 ms 降到 126.67–127.09 ms，同轮 K32 为 121.23–121.96 ms。H8×32801 为 29.20–29.48 ms，同轮 K32 为 28.28–28.40 ms。独立 NCU 暂存版本为 167 寄存器、每 SM 子分区活动 warp 2.98、39.158B 动态指令，主核 147.31 ms。数据 `build/xqt-vc-attention/r120-{1729,2026}.json` 与 `r120-park.ncu-rep`。
+
+## R-121 · K64 shared 分数向量读写（SM89）
+
+`--online-k64-ablation` 的 `vc_online_k64_vector` 使用每线程 16 字节向量读写，保留 R-120 的 score 数据类型和 PV 次序。H8×32801、H7×73397 两个种子的完整输出与 K64 对照逐位相同。默认专项 19 项通过。
+
+73K 向量暂存为 123.71–124.19 ms，同轮标量暂存为 127.10–127.46 ms，K32 为 121.76–122.01 ms，Sage 为 83.25–83.53 ms。32K 尾块向量版为 28.72–28.86 ms，同轮标量暂存为 29.44–29.58 ms，K32 为 28.18–28.43 ms。独立 73K NCU 的 LSU 指令由 5.234B 降至 4.351B，总动态指令由 39.158B 降至 38.275B，寄存器均为 167。当前最快精度路线仍是 32-key。K64 未实现跨对预取重叠，该代价仍与在线更新区间耦合。原始结果为 `build/xqt-vc-attention/r121-{1729,2026}.json` 和 `r121-{park,vector}.ncu-rep`。
+
+## R-122 · K64 跨组预取（SM89）
+
+在 K64 向量暂存基础上，第一段 PV 完成后增加 CTA 同步，复用第一缓冲区异步加载下一组的第一个子块，与当前第二段 PV 重叠。H8×32801、H7×73397 两个种子的完整输出与 K64 逐位一致。73K 完整调用为 124.73–125.33 ms，同轮普通向量暂存为 123.22–123.74 ms，K32 为 121.14–121.72 ms，Sage 为 82.91–83.31 ms。32801 的重叠版为 29.18–29.30 ms，普通向量暂存为 28.63–28.86 ms。当前实现的预取和额外同步整体变慢。默认专项通过，原始数据 `build/xqt-vc-attention/r122-{1729,2026}.json` 和 `r122-regression.log`。
+
+## R-123 · 8K–32K 对齐与尾块复测（SM89）
+
+复用逐 token Q/K、逐通道 V 和二次 ExpCast 的 FP32 与 half2 两条路线。两组种子下两条路线在六个形状均精度胜、速度负。下表给出 half2 在同轮的范围，速度比为 Sage 延迟除以 VC 延迟，误差降幅以百分点计。
+
+| H×S | 速度比 | 相对 L2 降幅 |
+|---|---:|---:|
+| 8×8192 | 0.696–0.704× | 0.0368–0.0695 |
+| 8×8193 | 0.708–0.714× | 0.0352–0.0683 |
+| 8×16384 | 0.664–0.671× | 0.0125–0.0505 |
+| 8×16385 | 0.693–0.694× | 0.0337–0.0489 |
+| 8×32768 | 0.650–0.652× | 0.0507–0.0589 |
+| 8×32769 | 0.711–0.712× | 0.0392–0.0795 |
+
+完整精度、耗时与二进制哈希见 `build/xqt-vc-attention/r123-{1729,2026}.json`。
+
+## R-124 · Half2 ExpCast 直接填码（SM89）
+
+在 R-117 上直接执行 packed binary16 乘以各 lane 的 `2^-24`，保留 subnormal 结果并复用非负夹取和取字节。CUDA 13.1 的 ptxas 拒绝该乘法的立即数操作数，改用寄存器常量后编译成功。H8×257、H8×8192、H7×73397 两种子共六组完整输出与原 half2 路线逐位一致。默认专项 19 项通过。
+
+73K 完整调用从 121.12–121.71 ms 降为 119.03–119.61 ms，Sage 为 82.77–83.22 ms。8192 延迟下降 1.6%–2.7%，257 的同轮差异方向随种子变化。73K 的 NCU 总动态指令由 41.881B 降至 39.598B（-5.45%），寄存器均为 160，重放时长 137.97→136.31 ms。原始结果 `build/xqt-vc-attention/r124-{1729,2026}.json` 及 `r124-{half2,half2_pack}.ncu-rep`。
+
+## R-125 · 相邻两个 K token 共用 INT8 缩放（SM89）
+
+`--k-scale-pair-ablation` 固定 R-124 的直接填码和其余配置。量化时按两个相邻 key 的联合 amax 生成一个缩放。每个 lane 的两个相邻分数共享 K 缩放，独立于 K 字对打包。RTX 4070 Ti SUPER，BF16 D128 非因果 Gaussian，seed 1729/2026。
+
+| H×S | Sage ms | 逐 token K ms | 两 token 共用 ms | 两 token 共用双胜 |
+|---|---:|---:|---:|---:|
+| 8×257 | 0.090–0.098 | 0.065–0.066 | 0.068–0.069 | 2/2 |
+| 8×2049 | 0.1990–0.1995 | 0.1919–0.1992 | 0.1971–0.1972 | 2/2 |
+| 8×8192 | 1.438–1.453 | 2.033–2.054 | 2.043–2.060 | 0/2 |
+| 8×32769 | 19.987–20.103 | 27.629–27.876 | 27.798–27.933 | 0/2 |
+| 7×73397 | 82.863–83.209 | 118.930–119.509 | 119.307–119.729 | 0/2 |
+
+共用缩放组对 Sage 精度胜 10/10，73K 相对 L2 为 3.8803%–3.8818%，逐 token 对照为 3.8670%–3.8711%。73K NCU 的 FMA 管线指令从 18.943B 降到 18.280B，LSU 从 4.277B 降到 3.982B，总指令从 40.924B 降到 39.892B，寄存器均为 160。主核重放从 134.57 增至 134.93 ms。保留逐 token K 为长序列候选。默认专项 19 项通过。原始结果 `build/xqt-vc-attention/r125-{1729,2026}.json` 与 `r125-{token,pair}.ncu-rep`。
+
+## R-126 · 精度路径上的 PV 直接累加（SM89）
+
+`--direct-pv-precision-ablation` 对照沿用 R-124 的逐 token Q/K、逐通道 V 和 half2 二次 ExpCast 直接填码。仅改变 PV 累加顺序。直接累加在 257、2049、8192、32769、73397 的两个种子上分别双胜 2、0、0、0、0 组。73K 完整调用由独立 FP32 更新的 119.19–119.66 ms 降到 114.59–114.89 ms，Sage 为 83.05–83.33 ms。候选相对 L2 为 3.9346%–3.9603%，Sage 为 3.9023%–3.9032%。32K 尾块由 27.68–27.87 ms 降到 26.74–26.89 ms，两例仍有精度优势。8192 和 2049 两例各自均比独立更新慢。73K NCU 总指令 40.924B→36.677B，FMA 管线 18.943B→14.405B，寄存器 160→158，重放时长 134.57→128.63 ms。73K 精度候选继续使用独立更新。证据 `build/xqt-vc-attention/r126-{1729,2026}.json`、`r126-{hoist,direct}.ncu-rep`。
+
+## R-127 · PV fragment 分组宽度（SM89）
+
+固定 R-124 逐 token Q/K、逐通道 V、直接填码和独立 FP32 更新。`--pv-group-ablation` 对照稳态 MatrixV 每批的 2、4、8、16 个 PV fragment。尾块保持每批 2 个。H8×32769 与 H7×73397 各两个种子，共 12 个配对输出逐位一致。默认专项 19 项通过。
+
+| 分组宽度 | 32769 完整调用 ms | 73397 完整调用 ms | 73K NCU 指令 B | 寄存器/线程 | 活动 warp/SM 子分区 |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 29.29–29.33 | 125.22–125.39 | 41.750 | 157 | 2.98 |
+| 4 | 28.41–28.72 | 122.43–122.75 | 41.371 | 157 | 2.98 |
+| 8 | 27.79–27.92 | 119.46–119.60 | 40.924 | 160 | 2.98 |
+| 16 | 29.70–29.89 | 127.85–127.86 | 40.626 | 190 | 2.00 |
+
+两形状均保留宽度 8。同轮 Sage 完整调用分别为 19.86–20.00 和 83.10–83.41 ms。宽度 16 的指令减少约 0.73%，活动 warp 与寄存器占用同时变化，延迟上升约 7%。原始证据 `build/xqt-vc-attention/r127-{1729,2026}.json` 和 `r127-g{2,4,8,16}.ncu-rep`。
+
+## R-128 · 按 tile 交替使用直接 PV 累加（SM89）
+
+固定 R-126 的逐 token Q/K、逐通道 V、half2 二次 ExpCast 和分组宽度 8。仅在稳态 MatrixV 的 warp 缩放全为 1 时，按 tile 序号每两块或四块选择一次直接 PV，其他块做独立更新，复用同一在线累加状态。两个种子 1729/2026。73K 同轮 Sage、独立、全直接、每两块一次、每四块一次完整调用分别为 78.26–78.49、112.38–112.76、107.94–108.33、113.57–113.66、115.22–115.54 ms。两个交替变体相对 L2 分别为 4.7652%–4.8179% 和 4.1196%–4.1488%，高于全直接和 Sage。32769 两个交替变体也慢于独立更新，分别 0/2 和 1/2 保持 Sage 精度优势。257 是 MatrixV 禁用对照，交替变体与独立更新的抽样误差相同。默认专项 19 项通过。原始数据 `build/xqt-vc-attention/r128-{1729,2026}.json`。
+
+## R-129 · 注意力主核寄存器上限（SM89）
+
+`--register-cap-ablation` 固定 R-124 缩放与 PV 路线，只在注意力主核使用 `__maxnreg__`。两种子下 H8×32769 与 H7×73397 各两个寄存器上限的输出均与无上限对照逐位一致。默认专项 19 项通过。
+
+| 每线程寄存器 | 32769 完整调用 ms | 73397 完整调用 ms | 73K 活动 warp/SM 子分区 | 本地 load/store sectors B |
+|---:|---:|---:|---:|---:|
+| 160（无上限） | 26.02–26.18 | 112.46–112.70 | 2.98 | 0 / 0 |
+| 152 | 26.59–26.69 | 114.33–114.61 | 2.98 | 0 / 0 |
+| 128 | 27.25–27.51 | 117.38–117.99 | 3.96 | 2.947 / 0.886 |
+
+同轮 Sage 为 19.02–19.21 ms 和 78.38–78.53 ms。用上限 128 增加活动 warp 的代价是本地内存访问与 4.4%–4.7% 的完整调用回退。上限 152 未提高占用率，亦增加耗时。保留编译器默认寄存器分配。原始结果 `build/xqt-vc-attention/r129-{1729,2026}.json` 与 `r129-r{0,152,128}.ncu-rep`。
+
+## R-130 · 逐 token Q/K 精度路线的 exp2f 参照（SM89）
+
+在 R-124 路线只替换概率编码，对照 `exp2f` 后舍入为 E4M3 和 half2 二次 ExpCast 直接填码。相同 BF16 D128 非因果高斯输入、seed 1729/2026。两种编码在 257、2049、8192、73397 上各自双胜 2/2、1/2、0/2、0/2。两种编码在八组均比 Sage 的相对 L2 低，`exp2f` 比直接填码再降 0.0127–0.0349 个百分点。73K 同轮 Sage 78.18–78.40 ms、直接填码 112.38–112.74 ms、`exp2f` 111.03–111.47 ms。NCU 主核总指令从 40.924B 降到 40.850B，寄存器均为 160。该对照将当前 73K 的编码时延差限制在约 1.1%–1.2% 的完整调用差异。`exp2f` 用作分析参照，ExpCast 是候选路径。证据 `build/xqt-vc-attention/r130-{1729,2026}.json` 和 `r130-{exp2,expcast_half2_pack}.ncu-rep`。
+
+## R-131 · 概率对 FP16 求和（SM89）
+
+保持 R-124 的 half2 二次 ExpCast 直接填码。将两个解码的 E4M3 概率先用 FP16 相加，再转成 FP32 供在线分母累加。257、2049、8192 和 73397 各两个种子，相对 L2 与 FP32 对加法最多相差 0.000026 个百分点。257 和 2049 各双胜 2/2，8192 和 73397 各双胜 0/2。2049 的完整调用为 0.1716–0.1718 ms，同轮 Sage 为 0.1784–0.1856 ms，原 FP32 对加法为 0.1785–0.1875 ms。73K 的 FP16 与 FP32 对加法分别为 113.40–113.68 与 112.48–112.75 ms。73K NCU 总指令 40.924B→40.481B，寄存器均为 160。保留 FP32 为长序列候选，2049 的速度边界需要更多种子复测。默认专项 19 项通过。原始结果 `build/xqt-vc-attention/r131-{1729,2026}.json` 与 `r131-{pack,sum}.ncu-rep`。
+
+## R-132 · 2048 对齐和 2049 尾块的独立种子复测（SM89）
+
+在 R-131 配置下使用 93、811、17、29、314、2718、65537、823 八个未参与 R-131 的种子。H8×2049 的 FP16 概率对求和为 8/8 双胜，速度比 1.035–1.075×，加上 R-131 为 10/10。该形状的 FP32 二次编码在独立种子下为 8/8 双胜（1.019–1.066×），直接填码配 FP32 对求和为 1/8 双胜。H8×2048 的三种配置均为 0/8 速度胜，FP32 二次编码精度胜 8/8，另两条路线各精度胜 7/8。2049 的派发候选使用 FP16 对求和。只按一个形状的结果派发到邻近长度会遗漏对齐边界。原始数据 `build/xqt-vc-attention/r132-{93,811,17,29,314,2718,65537,823}.json`。
+
+## R-133 · MatrixV 对齐及中短序列派发（SM89）
+
+`--matrix-v-dispatch-ablation` 固定 R-131 精度配置。实验库在 BF16 非因果非平滑且 Q/KV 长度均至少 1024 时使用 MatrixV，不区分对齐和尾块。标准库仍只在至少 32768 且 KV 有尾块时采用 MatrixV。新增路线上同时生效的布局包括 K 字对、V 预打包和概率 LDSM。seed 1729/2026，H8×{1024,1025,2048,2049,8192,8193,32768,32769} 共 16 组完整输出逐位一致。默认专项 19 项通过。
+
+8192/8193 完整调用下降 4.9%–5.4%，32768 从 28.20–28.31 降至 26.39–26.47 ms，Sage 为 18.77–18.84 ms。已经使用 MatrixV 的 32769 同轮差异方向不一致。1024、1025、2049 各双胜 2/2，2048 和全部 8K、32K 形状精度胜 2/2、速度胜 0/2。32768 的 NCU 主核总指令 9.946B→9.227B，LSU 1.696B→0.975B，寄存器 168→160，重放 30.65→28.50 ms。标准路由只作为对照，扩展路由仍是可选实验。数据 `build/xqt-vc-attention/r133-{1729,2026,bitwise}.json` 与 `r133-{standard,extended}.ncu-rep`。
+
+## R-134 · 73K warp 发射与等待对照（SM89）
+
+固定 R-129 无上限逐 token VC 和官方 Sage 默认。H7×73397，独立 NCU 基准时钟冷缓存重放。VC / Sage 在每 SM 子分区有 2.98 / 1.99 活动 warp、0.90 / 0.49 可发射 warp、55.56% / 33.21% 发射活跃率。VC / Sage 的 long scoreboard 1.10% / 2.13%，short scoreboard 6.94% / 5.07%，固定延迟等待 24.49% / 28.83%，math pipe throttle 24.30% / 31.82%，MIO throttle 1.12% / 2.35%。主核重放 120.76 / 85.80 ms。比例按各自活动 warp 计算。VC 已具备更高的发射活跃率，结合 R-115/R-129 的动态计数，优先减少每个 tile 对每个 query 的非 MMA 工作，并用完整调用确认吞吐收益。原始报告 `build/xqt-vc-attention/r134-{vc,sage}.ncu-rep`。
+
+## R-135 · 在 log2 域保存分数和行峰值（SM89）
+
+`--log2-score-ablation` 将 log2(e) 合并入点积缩放，ExpCast 和在线重标定直接使用 log2 域的分数差。点积缩放的 FP32 舍入顺序随之改变。保持 R-124 的其余配置。两种子下 257、2049、8192、32769、73397 各双胜 2/2、1/2、0/2、0/2、0/2，10 例均精度胜。与自然指数域对照相比，相对 L2 最大绝对变化为 0.000241 个百分点。73K 从 119.03–119.43 ms 降至 117.58–117.81 ms，同轮 Sage 为 82.90–83.12 ms。73K NCU 动态指令 40.924B→39.671B，FMA 管线 18.943B→17.617B，寄存器均为 160，重放时长 135.24→132.95 ms。32769 完整调用下降 0.46%–0.94%。默认专项 19 项通过。原始数据 `build/xqt-vc-attention/r135-{1729,2026}.json` 与 `r135-{natural,log2}.ncu-rep`。
+
+## R-136 · tile 内 packed FP16 分母累加（SM89）
+
+`--tile-sum-ablation` 固定 log2 分数和扩展 MatrixV 派发。每个 lane 在 tile 内将四对 E4M3 解码为 `half2` 并逐分量求和，转到 FP32 后横向合并。在线分母保留 FP32。H8×2048、H8×2049、H8×32768、H7×73397 两个种子，tile 累加相对 FP32 对照的相对 L2 最大绝对变化为 0.000059 个百分点。两种方式均在这八组精度胜，在 2049 双胜 2/2，其余形状双胜 0/2。73K 的 tile 和 FP32 对照为 118.51–118.51 和 117.49–117.90 ms。NCU 总指令从 39.671B 降至 38.492B，寄存器均为 160，重放从 131.10 增至 135.92 ms。保留 FP32 分母路径为长序列候选。默认专项 19 项通过。原始数据 `build/xqt-vc-attention/r136-{1729,2026}.json` 与 `r136-{fp32,tile}.ncu-rep`。
+
+## R-137 · 统一行峰值重标定（SM89）
+
+`--clamped-rescale-ablation` 固定 log2 分数与扩展 MatrixV，采用 `exp2f(fminf(0, old_max - new_max))` 处理在线重标定。两个相同的无穷峰值相减为 NaN，夹取将其映射到 0，从而保留单位重标定。H8×257、H8×2049、H8×32768、H7×73397 各两个种子的完整输出逐位一致。73K 完整调用 117.57–117.76→119.31–119.71 ms，32768 为 27.25–27.38→27.69–27.75 ms。NCU 总指令 39.671B→39.303B，寄存器 160→158，主核重放 133.84→134.54 ms。继续使用相等峰值短路。默认专项 19 项通过。数据 `build/xqt-vc-attention/r137-{1729,2026}.json` 与 `r137-{standard,clamped}.ncu-rep`。
+
+## R-138 · 逐 token K 缩放向量加载（SM89）
+
+`--vector-k-scale-ablation` 固定 log2 分数、扩展 MatrixV 和 FP32 分母。每个 lane 用对齐的 `ld.global.v2.f32` 加载两个 K 缩放，数值与原标量读取相同。H8×2049、H8×32768、H7×73397 两个种子的完整输出均逐位一致，默认专项 19 项通过。
+
+73K 完整调用从 117.69–117.99 降为 116.66–116.81 ms，同轮 Sage 为 82.94–83.04 ms。32768 从 27.32–27.37 降为 27.14–27.22 ms。2049 从 0.1825–0.1834 增为 0.2032–0.2045 ms，两个种子都失去速度胜。73K NCU 总指令 39.671B→39.303B、LSU 4.277B→3.982B、寄存器 160→162，主核重放 132.13→132.29 ms。长序列完整调用收益需要复测。数据 `build/xqt-vc-attention/r138-{1729,2026}.json` 与 `r138-{scalar,vector}.ncu-rep`。
+
+## R-139 · K 缩放随 K/V 异步预取（SM89）
+
+在 R-138 配置下比较标量全局加载、向量全局加载和向量 shared 加载。shared 版本在同一 cp.async 提交组中复制 32 个 K 缩放，使用原有 CTA 等待和同步。种子 93、811 下 H8×2049、H8×32768、H7×73397 共 12 次对照逐位一致。默认专项 19 项通过。
+
+| H×S | Sage ms | 标量 ms | 向量全局 ms | shared ms |
+|---|---:|---:|---:|---:|
+| 8×2049 | 0.205–0.210 | 0.170–0.171 | 0.207–0.210 | 0.185–0.193 |
+| 8×32768 | 19.79–19.97 | 27.20–27.50 | 27.06–27.32 | 26.95–27.07 |
+| 7×73397 | 82.86–83.19 | 117.42–117.83 | 116.63–116.67 | 115.47–115.81 |
+
+73K 标量、向量全局、shared 的动态指令为 39.671B、39.303B、37.847B，寄存器为 160、162、158，NCU 核重放为 133.15、132.88、131.25 ms。shared 版本在 73K 同轮快 1.66%–1.71%，在 2049 继续保留更快的标量候选。原始数据 `build/xqt-vc-attention/r139-{93,811}.json` 与 `r139-{scalar,vector,staged}.ncu-rep`。
+
+## R-140 · K 操作数 16 字节加载（SM89）
+
+`--wide-k-ablation` 固定 R-139 shared K 缩放，将两个连续 INT8 MMA 步骤的 K 操作数按 lane 重新排列，以一次 `ld.shared.v4.b32` 读取。保留原点积次序。H8×2049、H8×32768、H7×73397 各两个种子，共六组完整输出逐位一致。默认专项 19 项通过。
+
+73K 的 8 字节和 16 字节布局分别为 111.26–113.59 和 113.31–115.02 ms，Sage 为 79.87–80.65 ms。两种子宽读取均落后同轮对照约 1.3%–1.8%，32768 落后约 2.1%–2.8%。NCU 73K 的 LSU 指令 4.056B→3.467B，shared load wavefront 5.623B→7.992B，寄存器均为 158。NCU 重放快于对照，完整调用回退，使用完整调用指标决定采纳。数据 `build/xqt-vc-attention/r140-{1729,2026}.json` 与 `r140-{pair,quad}.ncu-rep`。
+
+## R-141 · 16 字节 K 读取的 bank 映射（SM89）
+
+将相邻四 lane 组映射到 shared bank 的两半。H8×2049、H8×32768、H7×73397 两个种子的输出与 8 字节读取逐位一致，默认专项 19 项通过。73K NCU shared load wavefront 从宽读取初版 7.992B 降至 5.626B，8 字节对照为 5.623B。宽读取仍将 LSU 指令从 4.056B 降至 3.467B，寄存器均为 158。73K 完整调用从宽读取初版 122.50–122.67 ms 降至 120.07–120.26 ms，8 字节对照为 120.18–120.54 ms，Sage 为 86.40–86.60 ms。32768 相对 8 字节对照的差异在两个种子间方向相反，继续保留 8 字节布局为主要候选。数据 `build/xqt-vc-attention/r141-{1729,2026}.json` 与 `r141-{pair,quad,quad_swizzle}.ncu-rep`。
+
+## R-142 · 宽 K 读取的 QK 累加链宽度（SM89）
+
+`--wide-k-chains-ablation` 固定 R-141 的 bank 映射，对比 1、2、4 个并行累加 fragment。每个 fragment 内的 INT8 点积顺序保持相同。H8×32768、H7×73397 各两个独立种子，8 次配对逐位一致。73K 的完整调用分别为 120.02–120.43、120.01–120.47、119.95–120.36 ms，Sage 为 86.46–86.71 ms。32768 的宽度胜负随种子变化。三者均为 158 寄存器、每 SM 子分区约 2.98 活动 warp、约 37.257B 动态指令。当前宽布局保持两条链。默认专项 19 项通过。原始数据 `build/xqt-vc-attention/r142-{93,811}.json` 与 `r142-c{1,2,4}.ncu-rep`。
+
+## R-143 · 分段 KV 后合并 FP32 分子和分母（SM89）
+
+在 R-139 的 shared K 缩放路线，将 KV tile 均匀划分给 1、2 或 4 个 CTA，每段保留 FP32 分子、分母和 log2 峰值，合并时统一到全局峰值，再应用 V 缩放并输出 BF16。实验只派发至支持 MatrixV 的形状，Q/KV 长度均至少 1024。CUDA trace 同时归集主核和合并核。默认专项 19 项通过。
+
+两个种子和 1025、2048、2049、32768、73397 共十组，2 段和 4 段均比单段相对 L2 更低，十组均比 Sage 相对 L2 更低。两种分段方式的完整调用均慢于同轮单段。73K 的单段、2 段、4 段分别为 120.21–120.67、123.39–123.60、124.65–125.06 ms，Sage 为 86.34–86.68 ms。4 段相对 L2 为 3.8429%–3.8435%，单段为 3.8669%–3.8709%。seed 1729 73K 合并核中位数分别约 1.28 和 2.25 ms。数据 `build/xqt-vc-attention/r143-{1729,2026}.json`。
+
+## R-144 · 分段 KV 配直接 PV 累加（SM89）
+
+固定 R-143 的 log2 分数和 shared K 缩放，在 1、2、4 段分别比较独立 FP32 更新和直接 PV。两个种子、H8×2049、H8×32768、H7×73397。73K 直接 PV 的单段、2 段、4 段为 122.24–122.25、126.75–126.93、128.33–128.51 ms。4 段相对 L2 为 3.8542%–3.8653%，两例重新取得 Sage 精度优势。同轮单段独立更新为 120.51–120.61 ms、Sage 为 86.47–86.82 ms。2049 的 2 段直接 PV 两例双胜，4 段只精度胜。32768 的直接候选全部精度胜、速度负。原始数据 `build/xqt-vc-attention/r144-{1729,2026}.json`。
+
+## R-145 · ExpCast 概率缩幅模拟（SM89）
+
+固定逐 token INT8 Q/K 与逐通道 E4M3 V。先将二次 ExpCast 编码解码为数值，再乘以 `2^-shift` 并重新舍入到 E4M3。四种子覆盖 H8×2049、H8×32768、H7×73397。73K 最大绝对相对 L2 变化在 `shift=5` 时约 0.00059 个百分点，在 `shift=6` 时约 0.0040 个百分点。使用 `shift=6` 进行单 tile FP16 PV 原生对照。32 项绝对乘积和上界为 `32×4×448=57344`，低于 FP16 最大有限值。数据 `build/xqt-vc-attention/r145-probability-shift.json`。
+
+## R-146 · 单 tile FP16 PV 和缩幅对照（SM89）
+
+`--fp16-pv-ablation` 比较原 FP32 PV、缩幅 FP32 PV 与缩幅 FP16 PV。在线分子和分母始终为 FP32。两个种子下三种路线均在 H8×2049 双胜，在 H8×32768 与 H7×73397 精度胜、速度负。73K 缩幅 FP32 为 122.61–123.12 ms，缩幅 FP16 为 126.87–127.15 ms，Sage 为 86.83–87.07 ms。固定缩幅后改用 FP16 的相对 L2 变化至多约 0.00021 个百分点。73K NCU 指令 39.616B→48.752B，寄存器 158→152。短重放减少但完整调用增加。默认专项 19 项通过。数据 `build/xqt-vc-attention/r146-{1729,2026}.json` 和 `r146-{fp32,fp32_small,fp16_small}.ncu-rep`。
+
+## R-147 · 13 个形状复测 log2 分数与 shared K 缩放（SM89）
+
+RTX 4070 Ti SUPER 上采用 BF16 D128 非因果高斯输入和种子 314、2718，旋转顺序比较完整调用与官方 SageAttention v2.2.0 默认 CUDA。shared K 缩放候选对 Sage 精度胜 25/26，速度胜和双胜均为 10/26。256、257、1024、1025、2049 分别双胜 2/2，速度比依次为 1.391–1.416×、1.345–1.355×、1.299–1.305×、1.354–1.433×、1.113–1.161×。2048 两例速度负，一例相对 L2 比 Sage 高 0.00049 个百分点。8192、8193、16384、16385、32768、32769、73397 两例均精度胜、速度负。73K 速度比为 0.717–0.718×，相对 L2 降低 0.0346–0.0644 个百分点。原始结果 `build/xqt-vc-attention/r147-{314,2718}.json`。
+
+## R-148 · 直接生成缩幅 ExpCast 编码的模拟（SM89）
+
+沿用 R-145 四种子和三形状。将二次公式的编码偏置从 120 调至 72，令峰值为 4。偏置调整在正常数区间等价于指数平移，次正规数区间需要独立处理。73K 上仅调偏置将相对 L2 增加 0.300–0.342 个百分点。为 `log2(p) < -8` 增加连续线性段后，增幅降到 0.022–0.024 个百分点，仍大于同幅度重新量化的 0.003–0.004 个百分点。当前两种直接公式均未进入原生基准。数据 `build/xqt-vc-attention/r148-small-bias.json`。
+
+## R-149 · half2 Horner 二次 ExpCast（SM89）
+
+`--horner-expcast-ablation` 固定 R-139 的其余配置，用两条 half2 FMA 计算 `affine + f*(2.5*f - 2.5)`，编码幅度保持原值。H8×2048、H8×2049、H8×8192、H8×32768、H7×73397 各两个种子，相对标准二次实现的相对 L2 最大绝对变化 0.00068 个百分点。十组均精度胜，2049 双胜 2/2。73K 完整调用缩短 1.56%–1.80%，同轮 Sage/VC 速度比 0.709–0.737×。32768 两组完整调用均略慢于原二次式。NCU 73K 总指令 37.847B→37.258B，FMA 管线 17.525B→17.009B，寄存器均为 158。默认专项 19 项通过。数据 `build/xqt-vc-attention/r149-{1729,2026}.json` 与 `r149-{standard,horner}.ncu-rep`。
+
+## R-150 · Horner ExpCast 提前零码截断（SM89）
+
+将 half2 指数下限从 −16 提高到 −15，二次式在 −15 得到零码，从而移除打包后的非负夹取。首次实验未接入新下限，逐位检查报错；修正后 H8×2049、H8×32768、H7×73397 在种子 93、811 下均逐位一致。73K 的完整调用相对 Horner 对照分别快 0.46% 和慢 0.36%，两者完整调用均落后官方 Sage。NCU 动态指令 37.258B→36.669B，寄存器均为 158，主核重放 140.59→138.86 ms。暂无稳定的完整调用收益，不调整默认派发。默认专项 19 项通过。数据 `build/xqt-vc-attention/r150-{93,811}.json` 和 `r150-{horner,horner_early_clip}.ncu-rep`。
+
+## R-151 · MatrixV 主核的 CTA 切头间隔（SM89）
+
+`--cta-head-group-ablation` 固定 R-149 Horner、FP32 PV 和 shared K 缩放，对照原有整头连续排布、每 1 个 query CTA 切头、每 16 个 query CTA 切头。两次同进程旋转完整调用，以官方 SageAttention v2.2.0 默认 CUDA 为基线。H8×1025、2048、2049、8192、32768 和 H7×73397 各两个种子，两种候选的 24 次完整输出与原排布逐位一致。三个排布均精度胜 12/12，双胜仅发生于 1025、2049 各 2/2。非 MatrixV 不启用重排，超出网格范围时回退原排布。默认派发未改。
+
+| H×S | Sage ms | 整头 ms | 每 1 块 ms | 每 16 块 ms |
+|---|---:|---:|---:|---:|
+| 8×1025 | 0.0975–0.1041 | 0.0736–0.0801 | 0.0678–0.0700 | 0.0698–0.0706 |
+| 8×2048 | 0.1323–0.1370 | 0.1544–0.1560 | 0.1449–0.1524 | 0.1532–0.1690 |
+| 8×2049 | 0.1720–0.1871 | 0.1549–0.1757 | 0.1477–0.1649 | 0.1575–0.1737 |
+| 8×8192 | 1.419–1.491 | 1.804–1.832 | 1.793–1.857 | 1.837–1.859 |
+| 8×32768 | 19.41–19.66 | 26.38–26.76 | 26.70–26.90 | 26.28–26.66 |
+| 7×73397 | 86.20–86.66 | 119.06–119.53 | 122.70–123.49 | 121.02–121.11 |
+
+73K NCU 独立重放：整头、每 1 块、每 16 块的 L2 sector hit rate 为 99.22%、88.81%、92.69%，DRAM 读取量为 1.469、17.443、11.465 GB；动态指令均约 37.26B，寄存器为 158、160、160。73K 完整调用相对整头分别慢 3.1%–3.3% 和 1.3%–1.7%，两个切头版本的重放时长略低于整头，因此不从单次重放推断运行时加速。长序列继续使用整头排布，1025、2049 的收益待留出种子复测。默认专项 19 项通过。数据 `build/xqt-vc-attention/r151-{1729,2026}.json` 与 `r151-g{0,1,16}.ncu-rep`。
+
+## R-152 · CTA 切头间隔的留出复测（SM89）
+
+重用 R-151 的三个原生二进制，种子 314、2718，各测 H8×1025、2048、2049、4096、4097。两候选共 20 次完整输出逐位一致。2049 的逐块切头在留出种子较原排布快 4.7%–5.2%，较官方 Sage 快 1.12–1.17×，对 FP32 SDPA 的相对 L2 低 0.0377–0.0840 个百分点；合并 R-151 后四个种子均双胜。1025 两次仍较 Sage 双胜，但逐块切头相对原排布一胜一负。2048 的逐块切头一例速度胜、一例精度胜，均未双胜；速度胜的那例相对 L2 高约 0.00030 个百分点。4096、4097 的原排布和两种切头均为精度胜、速度负。保持实验派发，不外推到其他头数、dtype 或真实模型激活。数据 `build/xqt-vc-attention/r152-{314,2718}.json`。
+
+## R-153 · K32 稳态预取与末块分离（SM89）
+
+`--steady-prefetch-ablation` 固定 R-149 Horner、逐 token INT8 Q/K、shared K 缩放和 FP32 PV。对照每 tile 动态判断是否预取，与稳态无条件预取、末块不预取。保留 `cp.async.wait_group 0`、每 tile 一次 CTA 屏障及原有双缓冲。实验只改 MatrixV 的 K32 循环，默认派发不变。RTX 4070 Ti SUPER，两种子、旋转顺序完整调用，对照官方 SageAttention v2.2.0 默认 CUDA，精度以 FP32 SDPA 为参考。
+
+覆盖 H8×1024、1025、2048、2049、4096、4097、32768 和 H7×73397。16 组完整 BF16 输出逐位一致，精度胜 16/16。1024、1025、2049 双胜各 2/2；2048 双胜 1/2；其余形状 0/2。73K 相对动态对照一次快 0.05%、一次慢 0.36%，完整调用仍为 Sage 的 1.38–1.39 倍。73K NCU 控制流管线指令 829.09M→681.80M，总指令 37.258B→37.185B，寄存器 158→159，独立重放 133.62→132.52 ms。维持动态预取作为长序列候选。默认专项 19 项通过。数据 `build/xqt-vc-attention/r153-{1729,2026}.json` 和 `r153-{dynamic,steady}.ncu-rep`。
+
+## R-154 · 稳态预取的对齐与尾块留出复测（SM89）
+
+重用 R-153 原生二进制，种子 93、811、314、2718 各测 H8×2048 和 H8×2049。8 组输出逐位一致。2049 的稳态候选对官方 Sage 双胜 4/4，完整调用快 1.13–1.17×，对 FP32 SDPA 的相对 L2 低 0.0377–0.0840 个百分点；相对动态预取快 3/4。2048 四例均速度负，三例精度胜、一例相对 L2 高 0.00030 个百分点。合并 R-153 后，稳态候选在 2049 双胜 6/6，在 2048 双胜 1/6。继续保留为 2049 实验候选，不改默认派发。数据 `build/xqt-vc-attention/r154-{93,811,314,2718}.json`。
+
+## R-155 · 将分母归约延后到输出端（SM89）
+
+`--late-denominator-ablation` 固定 R-149 Horner、逐 token INT8 Q/K、shared K 缩放和 FP32 PV。每个 lane 独立维护 FP32 在线分母，继续使用四 lane 共有的峰值重标定；只在输出端归约。默认和非 MatrixV 路径不变。RTX 4070 Ti SUPER，两个种子，同进程旋转顺序完整调用，对照官方 SageAttention v2.2.0 默认 CUDA 与 FP32 SDPA。
+
+H8×2048、2049、4096、4097、32768 和 H7×73397 共 12 组，逐 tile 与延后归约的相对 L2 最大差约 0.000014 个百分点。对 Sage 精度胜 12/12，只有 2049 双胜 2/2。73K 延后归约耗时 118.95–120.49 ms，同轮逐 tile 115.48–119.88 ms、Sage 85.93–86.72 ms；候选相对逐 tile 慢 0.51%–3.00%。NCU 总指令 37.258B→36.816B，寄存器 158→161。补测每子分区活动 warp 2.982→2.981、可发射 warp 0.821→0.800、发射活跃率 52.12%→50.85%、`wait` 22.31%→23.76%。未观察到 occupancy 下降；等待和发射指标仅作归因线索。默认专项 19 项通过。数据 `build/xqt-vc-attention/r155-{1729,2026}.json` 及 `r155-{tile,late}[-issue].ncu-rep`。
+
+## R-156 · 分母延后归约的长序列留出复测（SM89）
+
+重用 R-155 原生二进制，种子 93、811，各测 H8×32768 与 H7×73397。73K 延后归约比逐 tile 慢 0.24%–0.98%，合并 R-155 后四例均慢。32K 相对逐 tile 一例快 0.04%、一例慢 0.89%。四组均比官方 SageAttention v2.2.0 默认 CUDA 的相对 L2 低，但完整调用更慢。73K 相对 L2 低 0.0530–0.0572 个百分点。保留逐 tile 分母归约作为长序列候选，不改默认派发。数据 `build/xqt-vc-attention/r156-{93,811}.json`。
+
+## R-157 · K32 概率分母树形求和（SM89）
+
+`--denominator-tree-ablation` 固定 R-149 Horner ExpCast、FP32 在线分母和 FP32 PV。对照串行 FP32、FP32 四对平衡树、half2 四对平衡树后转 FP32，保持跨 lane 归约位置不变。RTX 4070 Ti SUPER，种子 1729、2026，H8×2048、2049、4096、32769 和 H7×73397；同进程旋转顺序测完整调用，对照官方 SageAttention v2.2.0 默认 CUDA 和 FP32 SDPA。两种树相对串行的最大相对 L2 变化低于 0.000045 个百分点。各路线精度胜 10/10、仅 2049 双胜 2/2。
+
+73K 的 FP32 树比串行慢 0.37%–1.88%，half2 树慢 0.14%–1.20%。NCU 总指令分别为 37.258B、37.258B、36.079B，寄存器均为 158；重放分别为 133.64、143.90、134.92 ms。32769 的 half2 树相对串行一次持平、一次快 6.48%。默认专项 19 项通过。数据 `build/xqt-vc-attention/r157-{1729,2026}.json` 与 `r157-{0,1,2}.ncu-rep`。
+
+## R-158 · 树形求和的中长序列留出复测（SM89）
+
+重用 R-157 原生二进制，种子 93、811，各测 H8×4096、32768、32769。三路在六组均比官方 Sage 精度高、速度慢。32768 的 half2 树相对串行两次均慢约 0.34%；32769 两次分别慢 0.18% 和 4.06%。不采用树形求和，默认派发未改。结论限于所测合成 BF16 非因果 D128 输入。数据 `build/xqt-vc-attention/r158-{93,811}.json`。
+
+## R-159 · PV 重标定分支外提（SM89）
+
+`--pv-rescale-branch-ablation` 固定 R-149 Horner、MatrixV、逐 token INT8 Q/K、shared K 缩放和 FP32 PV。对照循环内根据 `unit_fix` 选择加法/FMA、循环外静态选择，以及关闭 `skip_pv_rescale` 的始终 FMA。H8×2048、2049、4096、32768 和 H7×73397 两个种子共 10 组；两候选相对循环内路径均逐位一致，默认专项 19 项通过。
+
+循环外版本因模板同时保留两条实例化路径，寄存器 158→184，完整调用显著变慢，73K 为 138.79–143.51 ms。始终 FMA 版本寄存器 168，动态指令 37.258B→36.148B，73K 为 115.47–119.99 ms：一个种子相对循环内快约 3.0%，另一个慢约 0.6%，没有稳定收益。三条路线均精度胜 10/10；2049 各双胜 2/2，2048 只有循环内路径双胜 1/2，4096、32768 与 73397 均无双胜。重放主核时间为循环内 138.31 ms、循环外 170.92 ms、始终 FMA 126.46 ms，仍仅作归因证据；完整调用决定取舍。默认派发未改。数据 `build/xqt-vc-attention/r159-{1729,2026}.json` 与 `r159-{inner,outer,fma}.ncu-rep`。
+
+## R-160 · PV 始终 FMA 留出复测与 warp 占用（SM89）
+
+重用 R-159 二进制，种子 93、811，H8×32768 与 H7×73397 的八次候选配对逐位一致。始终 FMA 相对组内分支在 32K 快 1.81%–1.99%，在 73K 快 1.55%–3.49%。合并首轮，32K 四次均快，73K 三次快。四组均比 Sage 精度高，始终 FMA 延迟仍为 Sage 的 1.31–1.39 倍。三路 NCU 每子分区活动 warp 为 2.982、1.998、2.983，外提分支的寄存器增加伴随占用率下降。数据 `build/xqt-vc-attention/r160-{93,811}.json` 与 `r160-{inner,outer,fma}.ncu-rep`。
+
+## R-161 · 始终 FMA 的中序列对齐与尾块复测（SM89）
+
+重用 R-159 二进制，以种子 314、2718 测 H8×4096、4097、8192、8193、16384、16385。两候选与组内分支的 24 次输出配对均逐位一致。始终 FMA 在这 12 组相对组内路线的完整调用缩短 0.42%–8.97%。对官方 Sage 默认 CUDA 精度胜 12/12，速度胜 0/12。4097 最接近速度持平，Sage/VC 为 0.9636–0.9641×，相对 L2 降低 0.0083–0.0354 个百分点。数据 `build/xqt-vc-attention/r161-{314,2718}.json`。
+
+## R-162 · 始终 FMA 与 CTA 排布、预取的组合（SM89）
+
+`--pv-fma-schedule-ablation` 固定 R-159 始终 FMA。交叉对照原 CTA 排布和逐块切头、动态预取和稳态预取，六个种子各测 H8×2049、4096、4097、8193。三个变体相对原排布加动态预取的 72 次完整输出逐位一致。四条路线均在 2049 双胜 6/6，其中逐块切头加稳态预取较官方 Sage 默认 CUDA 快 1.090–1.308×。4096、4097 和 8193 四条路线均无双胜。4096 原排布加动态预取的最佳速度比为 0.988×，4097 原排布加稳态预取的最佳速度比为 0.965×。默认专项 19 项通过。数据 `build/xqt-vc-attention/r162-{1729,2026,93,811,314,2718}.json`。
+
+## R-163 · 4096 与 4097 的 CUDA 时间分解（SM89）
+
+`--trace-cuda` 允许在中序列独立采集旋转顺序 CUDA trace。重用 R-162 二进制，种子 314、2718，各测 H8×4096 和 H8×4097。始终 FMA、整头 CTA、动态预取版主核中位数为 0.355–0.372 ms，官方 Sage 默认 CUDA 主核为 0.252–0.269 ms。逐配对主核差约 0.100–0.103 ms。VC 其他 CUDA 核每次平均合计 0.026–0.035 ms，Sage 为 0.082–0.085 ms。两种方式的归因口径为主核中位数和其他核平均合计。数据 `build/xqt-vc-attention/r163-{314,2718}.json`。
+
+## R-164 · 始终 FMA 的 CTA 宽度（SM89）
+
+`--pv-fma-warps-ablation` 对照 2、4、8 warp，即 Q32、Q64、Q128。固定始终 FMA、整头 CTA 排布和动态预取，种子 314、2718 覆盖 H8×2048、4096、4097、8193。两候选的 16 次配对全部逐位一致。4 warp 在 4096、4097、8193 均为最快 VC，三条路线的速度比均低于官方 Sage 默认 CUDA。4097 的 2、4、8 warp 完整调用分别为 0.498–0.509、0.433–0.442、0.580–0.597 ms，Sage 为 0.412–0.414 ms。4097 NCU 每子分区活动 warp 为 2.306、2.739、1.999，寄存器均为 168，重放为 0.530、0.470、0.620 ms。后续中序列对照采用 4 warp。默认专项 19 项通过。数据 `build/xqt-vc-attention/r164-{314,2718}.json` 与 `r164-w{2,4,8}.ncu-rep`。
+
+## R-165 · 始终 FMA 的 PV 分组宽度（SM89）
+
+`--pv-fma-group-ablation` 固定 Q64、Horner ExpCast、整头 CTA 和动态预取，比较宽度 2、4、8、16。种子 314、2718 覆盖 H8×4096、4097、32768 与 H7×73397，24 次配对输出逐位一致。四条路线均精度胜 8/8、速度胜 0/8。宽度 8 在 4096、4097、32768 的六组中均为最快 VC。73K 宽度 8 为 108.31–109.81 ms，同轮 Sage 为 78.94–80.95 ms。四种宽度的寄存器均为 168，NCU 每子分区活动 warp 约 2.98，重放为 117.85、117.37、116.50、129.51 ms。保持宽度 8 作为始终 FMA 的对照。数据 `build/xqt-vc-attention/r165-{314,2718}.json` 与 `r165-g{2,4,8,16}.ncu-rep`。
+
+## R-166 · 始终 FMA 配合 K64 在线峰值（SM89）
+
+`--online-k64-fma-ablation` 固定 R-165 宽度 8 配置，对照 K32、原生 K64 和三种共享内存暂存实现。种子 314、2718 各测 H8×2049、4096、4097、32768 与 H7×73397。原生 K64 十组精度均胜官方 Sage 默认 CUDA，只有 2049 的两组双胜。2049 原生 K64 比 K32 快 5.34%–9.27%。73K 原生 K64 比 K32 慢 6.22%–6.29%，相对 L2 比 Sage 低 0.0340–0.0628 个百分点。73K NCU 的 K32、原生 K64、向量暂存版指令为 36.148B、32.561B、33.039B，每子分区活动 warp 为 2.98、1.99、1.99。长序列采用 K32 作为主对照。默认专项 19 项通过。数据 `build/xqt-vc-attention/r166-{314,2718}.json` 与 `r166-{k32,k64,k64_vector}.ncu-rep`。
+
+## R-167 · K64 在 2048 与 2049 的留出复测（SM89）
+
+重用 R-166 二进制，种子 93、811、1729、2026。原生 K64 在 2049 四组均双胜，合并 R-166 后为 6/6。六组同进程速度比为 1.120–1.273×，对 FP32 SDPA 的相对 L2 低 0.0231–0.0784 个百分点。2048 四组均精度胜，三组速度胜，最小速度胜幅约 0.24%。数据 `build/xqt-vc-attention/r167-{93,811,1729,2026}.json`。
+
+## R-168 · K64 的 2047–2050 邻域边界（SM89）
+
+重用 R-166 二进制，种子 314、2718、42、555。原生 K64 在 2047 双胜 1/4、2048 双胜 2/4、2050 双胜 4/4。2048 合并 R-167 为双胜 5/8，其中种子 314 相对 L2 高 0.00227 个百分点。2050 完整调用较官方 SageAttention v2.2.0 默认 CUDA 快 1.143–1.277×，相对 L2 低 0.0228–0.1132 个百分点。将 2049、2050 保留为实验派发候选，适用范围为所测 H8 BF16 非因果 D128 合成输入。数据 `build/xqt-vc-attention/r168-{314,2718,42,555}.json`。
+
+## R-169 · K64 在不同头数下的 2049/2050 初筛（SM89）
+
+重用 R-166 二进制，H1、H2、H4、H7、H16，各测 H×2049/2050 三个种子，共 30 组。H1 虽快于 Sage，却三种子均未优于 Sage 的相对 L2；H7 的 2050 三例均未同时胜速度与精度。H2、H4、H16 的 18 组中有 17/18 双胜，例外为 H4×2050 一例；总计 19/30 双胜。回归 19 项通过。该初筛不足以建立通用头数范围。数据 `build/xqt-vc-attention/r169-{314,2718,42}.json`。
+
+## R-170 · K64 的中间头数初筛（SM89）
+
+重用 R-166 二进制，H3、H5、H6、H8、H12，各测 H×2049/2050 三个种子，共 30 组。H8、H12 的 12 组均双胜；H3 两长度各 2/3 双胜，精度边界不稳；H5、H6 的 12 组仅 2 组双胜，虽相对 L2 均胜，速度多落后 Sage。结合 R-169，不把 K64 作为单纯长度阈值派发，候选仅在已测头数且逐种子双胜的形状上成立；其他头数和输入分布未验证。数据 `build/xqt-vc-attention/r170-{93,811,555}.json`。
+
+## R-171 · K64 与 warp 数交叉消融（SM89）
+
+`--online-k64-warp-ablation` 交叉测 K32/K64 与 2/4/8 warp，固定始终 FMA、QK token 量化、Horner ExpCast、MatrixV 与 PV 分组 8。种子 314、2718，覆盖 H8×2049、4096、4097、32768 和 H7×73397。K64 与同 warp K32 的 30 组完整输出均不逐位一致，三种 warp 下相对 L2 都略差于各自 K32，变化范围为 0.00088–0.00563 个百分点；与 Sage 对照仅 2049 双胜 4/4，其余长度均无双胜。4096 以上 K64 没有挽回完整调用速度。NCU 显示 2 warp 的 K32/K64 活跃 warp 为 2.49/2.00，4 warp 为 2.99/1.99，8 warp 为 2.00/2.00；4 warp K32 的 36.15B 指令与 2.99 活跃 warp 最有利。专项回归 19 项通过。未晋级 K64 warp 变体，默认派发不变。数据 `build/xqt-vc-attention/r171-{314,2718}.json` 与 `r171-{k32,k64}-w{2,4,8}.ncu-rep`。
+
+## R-172 · 始终 FMA 的寄存器上限（SM89）
+
+`--pv-fma-register-ablation` 固定 Q64、4 warp、K32、PV 分组 8，比较无上限、176、160、152 寄存器。种子 314、2718 覆盖 H8×2049、4096、32768 与 H7×73397，全部 24 组候选输出逐位一致。160/152 上限的 4K、32K、73K 完整延迟相对无上限在 −1.30% 至 +2.12% 内；NCU 活跃 warp 均约 2.98，未提高驻留。176 上限使活跃 warp 降至 1.99，长序列慢 13.3%–15.7%。2049 的 152 上限有首测加速，但未作为长序列策略晋级。默认派发不变，专项回归 19 项通过。数据 `build/xqt-vc-attention/r172-{314,2718}.json` 与 `r172-r{0,176,160,152}.ncu-rep`。
+
+## R-173 · 始终 FMA 的 QK 交错链数（SM89）
+
+`--pv-fma-chain-ablation` 固定 R-165 始终 FMA 的 4 warp、K32、PV 分组 8，仅比较 1、2、4 条 QK 交错链。种子 314、2718 覆盖 H8×4097、32768 与 H7×73397；三个版本的全部 18 次输出逐位一致。73K 完整调用差异不超过 0.33%，32K 不超过 1.17%；4K 两个种子的方向相反，最多变化 4.0%。寄存器均为 168，NCU 动态指令约 36.148B，活跃 warp 约 2.98。没有稳定加速，保留两链路线。Q/K 量化融合尚未实现；目前只确认两次独立量化 launch 的结构，融合的性能和正确性仍待验证。数据 `build/xqt-vc-attention/r173-{314,2718}.json` 与 `r173-c{1,2,4}.ncu-rep`。
+
+## R-174 · 2K Attention 核级时间分解（SM89）
+
+使用始终 FMA、4 warp 的 R-162 四个 CTA/预取组合，种子 314、2718，分别测 H8×2048 与 H8×2049，并用旋转顺序 CUDA trace 分解主核和准备核。VC 主核约 0.105–0.124 ms，Sage 主核约 0.067–0.102 ms；VC 其余核合计约 0.015–0.016 ms，Sage 约 0.041 ms。因此 Q/K 量化融合不能解释 VC 的主差距，暂不为减少一次 launch 引入融合重构。数据 `build/xqt-vc-attention/r174-{314,2718}.json`。
+
+## R-175 · 始终 FMA 路线的 MatrixV 消融（SM89）
+
+固定 4 warp、K32、PV 分组 8、Horner ExpCast，比较 MatrixV 关闭/开启。种子 314、2718、93、811，覆盖 H8×2048、2049、4096、4097、8193；所有 40 次输出逐位一致，精度完全相同。MatrixV 在 2048 完整调用仅快 0.8%–6.3%，仍为 Sage 的 0.85–0.94 倍；2049 快 11.5%–24.8%，四种子双胜 4/4；4096、4097、8193 分别比 Sage 慢约 7%–27%。同轮主核 trace 显示 MatrixV 在 2049–8193 均更快，完整调用也在所有种子下快于非 MatrixV。NCU 在 2049 显示指令 44.90M→33.95M、重放 182.27→162.43 μs；8193 NCU 重放反而从 1.974 增至 2.184 ms，与同轮完整调用方向相反，不据单次 NCU 排名宣称加速。默认派发不变，专项回归 19 项通过。数据 `build/xqt-vc-attention/r175-{314,2718,93,811}.json` 和 `r175-m{0,1}-{8_2049,8_8193}.ncu-rep`。
+
+## R-176 · 始终 FMA MatrixV 的多头短序列初筛（SM89）
+
+重用 R-175 二进制，以种子 314、2718 比较 MatrixV 开关，头数 1、2、4、7、8、12、16，长度 1024、1025、2048、2049、2050，共 70 组配对；候选与非 MatrixV 输出 70/70 逐位一致。MatrixV 路线在 140 个完整调用配对中双胜 105 次。逐头数双胜为 H1 12/20、H2 16/20、H4 18/20、H7 9/20、H8 16/20、H12 17/20、H16 17/20。H7 的 2049/2050 均未双胜；H8×2048 四组均未双胜，主要是 Sage 精度略胜或速度不够。短序列结果足以排除单一长度阈值，但还不足以制定普适头数路由。数据 `build/xqt-vc-attention/r176-{314,2718}.json`。
+
+## R-177 · MatrixV 多头初筛留出复测（SM89）
+
+重用 R-175 二进制，以留出种子 93、811 原样复测 R-176 的 70 个配对。70 次 MatrixV 输出仍全部与非 MatrixV 逐位一致。与 R-176 合并后，完整调用双胜 105/140；按头数分别为 H1 12/20、H2 16/20、H4 18/20、H7 9/20、H8 16/20、H12 17/20、H16 17/20。这里的 140 是形状×种子配对，不是独立真实模型样本；输入为合成 BF16 非因果 D128。未改默认派发，19 项专项回归通过。数据 `build/xqt-vc-attention/r177-{93,811}.json`。
+
+## R-178 · 始终 FMA MatrixV 的 split-KV 复测（SM89）
+
+固定 4 warp、K32、PV 分组 8、Horner ExpCast、MatrixV，比较 1/2/4 个 KV 分段；四种子 1729、2026、93、811 覆盖 H8×16384、16385、32768、32769 与 H7×73397。完整调用中 2/4 段的 40/40 配对均慢于单段；73K 慢 13.8%–14.6%，32K 慢约 14.5%–16.9%，16K 慢约 19%–24%。分段相对 L2 更低，但不补偿延迟。73K NCU 单段/2 段/4 段的寄存器为 168/170/170，每子分区活动 warp 为 2.98/2.00/2.00，可发射 warp 0.790/0.556/0.555，发射活跃率 51.27%/43.83%/43.69%。split-KV 降低而非提升该配置的驻留与发射，未晋级。专项回归 19 项通过。数据 `build/xqt-vc-attention/r178-{1729,2026,93,811}.json` 与 `r178-s{1,2,4}.ncu-rep`。
+
+## R-179 · K64 始终 FMA 的寄存器上限（SM89）
+
+`--online-k64-register-ablation` 固定 Q64、4 warp、原生 K64、MatrixV、Horner ExpCast，仅比较无上限、176、160、152 寄存器。RTX 4070 Ti SUPER 上对官方 SageAttention v2.2.0 默认 CUDA 做同进程旋转完整调用计时；BF16、D128、非因果，种子 314、2718、93、811，形状 H8×2049、H8×73397。各上限与无上限的 24/24 个输出配对逐位一致。2049 各版本均双胜，但 160/152 上限相对无上限四次均慢；无上限为 Sage 的 1.201–1.229×。73397 的 160/152 上限相对无上限分别降低延迟 6.42%–6.85% / 6.07%–6.34%，176 上限反而慢 1.42%–1.75%。160 上限仍比 Sage 多用约 36% 延迟，虽然对 FP32 SDPA 的相对 L2 低 0.03835–0.06775 个百分点，未实现双胜。
+
+H7×73397 的独立 NCU 重放用于诊断，头数与完整调用不同：无上限请求 169 个寄存器、实际分配 176，160/152 上限分别分配 160/152；每子分区活跃 warp 从 1.99 恢复到 2.98，发射活跃率从 42.08% 升至 47.00%/47.31%，即使动态指令从 32.56B 增至 33.21B/33.47B。该结果支持寄存器分配档位是 K64 回退的因素之一，不能据此推断 K64 已在同轮胜过 K32（本轮未纳入 K32）。不改默认派发；19 项专项回归通过。数据 `build/xqt-vc-attention/r179-{314,2718,93,811}.json` 与 `r179-r{0,176,160,152}.ncu-rep`。
+
+## R-180 · K32 对 K64 寄存器限制版的同轮长序列比较（SM89）
+
+为验证 R-179 的寄存器限制收益能否胜过 K32，重用官方 Sage v2.2.0 和 R-171 K32/4-warp MatrixV 二进制，同一 Python 进程中加入 K64 无上限、160、152 三个 R-179 探针轮换计时；三个种子 42、555、1729，共 18 个形状-种子配对：H8×2049、4097、32768、32769 及 H7/H8×73397。所有路线使用相同输入，完整调用含准备核；FP32 SDPA 在每头 128 个均匀抽样 query 上评估。
+
+K64-160 相对 K32：2049 延迟变化 −2.23% 至 +3.26%，4097 为 −0.02% 至 +2.43%；32768 为 −0.76% 至 +0.25%，32769 为 +0.14% 至 +0.59%。H7/H8×73397 稳定快 0.62%–0.80%，相对 L2 与 K32 持平或低至多 0.00083 个百分点；但仍比 Sage 慢，Sage/K64 延迟比仅 0.7309–0.7348。K64-152 在所有这些长度都慢于 K32，2049 与 73K 更明显。K64-160 对 Sage 只在 2049 双胜；4097 及以上均未同时胜过 Sage 的速度和相对 L2。结果支持 160 上限可作为 73K 的 K32 微幅替代候选，但没有改变“VC 尚未战胜 Sage”的结论，也未启用派发。数值上 K64 寄存器上限相对同 K64 无上限版 24/24 逐位一致；跨 K32/K64 不承诺逐位一致。专项回归 19 项通过。数据 `build/xqt-vc-attention/r180-{42,555,1729}.json`。
+
+## R-181 · PV 分组与 KV tile 交叉消融（SM89）
+
+固定 4 warp、MatrixV、Horner ExpCast，交叉测 K32 与 K64-160 的 PV 分组 4/8/16。三个种子 314、2718、93，测 H8×32768、32769 及 H7/H8×73397，共 36 个形状-种子-候选配对；官方 SageAttention v2.2.0 默认 CUDA 与各路线完整调用同进程轮换计时，FP32 SDPA 误差按每头 128 个均匀采样 query 计算。K32 的分组 4/16 与分组 8 输出逐位一致；K64-160 各分组和 K32 不逐位一致。所有路线在这 36 组中都没有同时胜过 Sage 的速度和相对 L2。
+
+K64-160 的 PV 分组 16 相对分组 8，在 H7/H8×73397 的 12 个比较中稳定快 0.35%–0.63%，相对 L2 数值相同；在 H8×32768/32769 的 12 个比较中变化 −0.39% 至 +0.59%，没有稳定增益。相对 K32-分组8，K64-160-分组16 在 73K 快约 1.1%–1.2%，但仍仅为 Sage 速度的 0.72–0.74 倍，L2 也仍更低但差距无法补偿延迟。H7×73397 NCU 中，K64-160 分组16 对比分组8 的动态指令 33.21B→33.08B，寄存器同为160，活跃 warp同为2.98，发射活跃率 47.02%→47.12%；NCU 主核重放 135.45→133.42 μs，作为诊断结果，不替代同轮完整调用结论。未更改默认派发；19 项专项回归通过。数据 `build/xqt-vc-attention/r181-{314,2718,93}.json` 与 `r181-vc_pv_fma_{k32_g8,k64r160_g8,k64r160_g16}.ncu-rep`。
+
+## R-182 · 73K 内存与 Tensor Core 活跃度诊断（SM89）
+
+对 R-181 的 H7×73397 K32-g8、K64-160-g8、K64-160-g16 各作一次 NCU kernel replay，采集 DRAM bytes/throughput、L2 sector hit/miss/throughput、SM 与 Tensor pipe 活跃率和 issue active。DRAM 读取约 256–260 MiB，占峰值吞吐约 68.9%–74.5%；L2 吞吐约 43.4%–43.7%，设备 aperture sector hit 约 4.81B、miss 约 8.2–9.1M。SM/Tensor pipe 时间活跃率约 53.0%–53.4%，issue active 约 47.0%–51.3%。读流量没有跑满 DRAM，Tensor pipe 与 issue 活跃率也留有余量；这些单次 replay 指标不足以把剩余差距归因成纯带宽限制。结合 R-181，优先继续降低核内非 MMA 指令/同步开销，并以同轮完整调用复核。单次 replay 只作诊断，不将其延迟视为基准。数据 `build/xqt-vc-attention/r181-detail-vc_pv_fma_{k32_g8,k64r160_g8,k64r160_g16}.csv` 与对应 `.ncu-rep`。
+
+## R-183 · 8、16、32 段 split-KV 完整调用与归并开销（SM89）
+
+固定 R-178 的 4 warp、Q64/K32、PV 分组 8、逐 token INT8 Q/K、Horner ExpCast、始终 FMA 和 MatrixV。受 [Flash-Decoding 的 KV 分段与在线 softmax 归并](https://pytorch.org/blog/flash-decoding/) 启发，检验更多分段能否缩短每 CTA 的处理时间。这里是全序列 attention。H7×73397 的单段网格为 `1147×7×1`（8,029 CTA、66 SM），已具备 query 轴并行。高分段数只在探针编译启用。每个 KV 分区输出 FP32 分子、分母和峰值，归并时对齐峰值并写回 BF16。
+
+RTX 4070 Ti SUPER、BF16、非因果、D128、合成高斯稠密自注意力。种子 1729 和 811 各复测以下六个形状。完整调用在默认流计入量化、临时分配和归并，预热 10 次，5 轮轮换测量，长度低于 16384 每轮 30 次，其余每轮 8 次。基线为官方 SageAttention v2.2.0 `eb615cf6cf4d221338033340ee2de1c37fbdba4a` 的默认 SM89 CUDA 路线。误差用每头 128 个等距 query 对全部 KV 的 FP32 math SDPA 相对 L2。表中为相对同轮单段的完整调用延迟增幅。
+
+| 形状 | 8 段 | 16 段 | 32 段 |
+| --- | ---: | ---: | ---: |
+| H8×2049 | 136.81%–155.88% | 381.88%–391.73% | 806.56%–815.54% |
+| H8×8193 | 54.60%–55.14% | 103.20%–105.52% | 231.38%–231.50% |
+| H8×32768 | 23.08%–24.38% | 36.27%–37.15% | 62.73%–63.10% |
+| H8×32769 | 23.85%–24.04% | 36.96%–37.77% | 63.89%–64.91% |
+| H7×73397 | 18.12%–18.47% | 24.51%–24.84% | 35.60%–35.74% |
+| H8×73397 | 17.63%–17.92% | 23.82%–28.03% | 35.42%–35.59% |
+
+36 组高分段配对在完整输出中均与单段存在位差，且相对 L2 均低于同轮单段和 Sage。相对 Sage 的速度胜为 0/36，双胜为 0/36。2/4 段也在前四个形状的 16 个对照中全部精度胜、速度负。单段在 H8×2049 双胜 2/2，其他形状全部速度负。原始逐形状和逐种子时间、误差、位级结果与哈希见 `build/xqt-vc-attention/r183-{1729,811}-h*-l*.json`，逐候选判定见 `r183-summary.json`。73K 多候选同进程的试跑在逼近显存上限后终止。有效数据分别用 `--pv-fma-split-ablation 8 16` 和 `--pv-fma-split-ablation 32` 在独立进程测量，两组都包含同轮单段和 Sage。仅 partial workspace 在 H7×73397 随分段数为 1.99/3.98/7.96 GiB，H8 为 2.27/4.55/9.10 GiB。
+
+H7×73397 的 NCU 采样确认 8/16/32 段将主核寄存器从 168 提至 170，活跃 warp/子分区从 2.98 降至约 1.99–2.00，发射活跃率从 51.28% 降至 43.38%/42.73%/41.46%。归并读 DRAM 约 2.14/4.28/8.55 GB，重放约 4.11/8.57/16.20 ms。提高 grid 的 CTA 数同时增加了归并流量，主核驻留和发射都下降。完整调用结果排除这些候选的派发。证据为同目录 `r183-h7-s{1,8,16,32}.{csv,ncu-rep}`、`r183-environment.json`、`r183-ncu-permission.json`。默认运行路径的专项回归通过 19 项。
+
+## R-184 · half2 绝对 score 与峰值归约（SM89）
+
+`--packed-score-ablation` 固定 K32、4 warp、MatrixV、Horner ExpCast、PV 分组 8 和 FP32 在线分母与分子。候选把反量化后的两行同列 log2 score 转成 half2 并打包存活，两个峰值共用 warp shuffle，在 half2 中减去相应峰值并执行原 Horner 表达式。基线保留 FP32 score，只在求得相对峰值的差之后转 half2。概率桥恢复同一 E4M3 行序，PV 的分组和累加顺序保持一致。该显式 probe 的精度证据覆盖所测有限范围合成输入。
+
+在 R-183 的完整调用与 FP32 SDPA 口径下，种子 1729 和留出种子 811 各测 H8×2048/2049/4096/4097/8192/8193/32768/32769 及 H7×73397/73408。全部 20 组完整输出均有位差，候选相对 L2 变化为 −0.00266 至 +0.00980 个百分点。候选对 Sage 精度胜 20/20，速度胜和双胜均为 2/20，发生在 H8×2049。相对 FP32-score VC，2048 快 0.98%–2.89%，2049 两次方向相反。4K 至 73K 所有配对的完整调用更慢，73397 慢 0.74%–0.75%，73408 慢 0.91%–0.95%。
+
+H7×73397 NCU 从 FP32-score 到 half2-score 的动态指令为 36.148B→36.222B，寄存器同为 168，每子分区活跃 warp 为 2.982→2.984，发射活跃率为 51.28%→50.64%。本实现减少峰值 shuffle 后，主核总体指令和完整调用均未获益。保留原 FP32 score 作为长序列候选。原始结果在 `build/xqt-vc-attention/r184-{1729,811}.json` 与 `r184-{fp32_score,packed_score}.{csv,ncu-rep}`。
+
+## R-185 · K64 共用一次 FP32 分子更新（SM89）
+
+`--k64-joined-pv-ablation` 固定 4 warp、K64、MatrixV、Horner ExpCast 和 PV 分组 16，交叉比较各自的分子更新策略与无上限/160 寄存器上限。两种策略共用一个 K64 组峰值。合并版将两次 FP8 MMA 连到同一个从零开始的局部分子，随后对 FP32 在线分子执行一次重标定和累加。两次分母更新保持原顺序。末尾单 K32 tile 沿用原路线。基准还纳入同源 K32 分组 8、官方 Sage 默认 CUDA 和冻结 R-094。
+
+种子 1729、811 复测 H8×2048/2049/4096/4097/8192/8193/32768/32769 与 H7×73397/73408。另用 811 测 H8×256/257/1024/1025 的边界。256/257 低于 MatrixV 探针门槛，4 组完整输出逐位相同。各上限的其余 44 组输出均有位差，合并前后相对 L2 最大绝对变化约 0.0005 个百分点。合并版对 Sage 的相对 L2 在 48/48 个配对中更低。无上限/160 版分别在 6/24 和 7/24 个配对双胜。256/257/1024/1025 各自只测一个种子。2048 的 160 合并版仅在 1729 双胜，2049 的两个合并版均双胜 2/2。4096 及以上两版均无双胜。
+
+73K 的两个长度、两个种子中，无上限合并版比同轮无上限独立更新快 6.87%–7.04%，速度为 Sage 的 0.727–0.731 倍。160 合并版相对同轮 160 独立更新慢 0.65%–0.97%。H7×73397 NCU 中，无上限合并后寄存器 169→168，活跃 warp/子分区 1.99→2.98，动态指令 32.56B→31.05B。160 的两版活跃 warp 均约 2.98，合并后动态指令 33.08B→31.50B，发射活跃率 47.11%→44.00%。保留 R-181 独立 PV 作为最强对照，合并 PV 可作为降低寄存器与 FP32 更新次数的候选。19 项专项回归通过。数据 `build/xqt-vc-attention/r185-{1729,811}.json` 与 `r185-k64_{separate,joined}_pv_r{0,160}.{csv,ncu-rep}`。
+
+## R-186 · K64 的 FP16 局部 PV 与 V 缩幅（SM89）
+
+`--k64-half-pv-ablation` 在 R-185 合并 PV 上，将逐通道 V 量化 scale 乘 128，从而将 E4M3 V 的绝对最大码值减为 3.5。ExpCast 概率保持原状。K64 分子从零开始做两轮 FP16 MMA，64 项绝对乘积和上界为 `64×256×3.5=57344`，然后转换至 FP32，执行在线分子更新。分母与峰值仍为 FP32。FP32 无缩幅与 FP32 缩幅使用同一合并结构，用于区分 V 重量化和 MMA 累加 dtype 的影响。同轮基线包括 R-181 的 K64/PV16/160 独立 FP32 PV 与官方 Sage 默认 CUDA。
+
+种子 1729、811 覆盖 H8×2048/2049/4096/4097/8192/8193/32768/32769 和 H7×73397/73408。160 上限、缩幅 FP16 版精度胜 20/20。H8×2049 双胜 2/2，完整调用快 1.162–1.231×。H8×4097 双胜 2/2，完整调用快约 1.003–1.005×，相对 L2 优势为 0.0191–0.0921 个百分点。其他形状速度胜 0/16。160 版相对 K64 独立 FP32 PV，32K 快 2.80%–4.76%，H7×73408 快 3.17%–4.10%，H7×73397 一组快 2.61%，另一组慢 1.37%。两种 73K 长度的 Sage/VC 速度比为 0.746–0.762×。结果限同机所测 BF16 D128 非因果输入。用零 Q/K 与常量同号 V 验证长度 1024、1025、1057 的 6 组满权重情况下的有限值与输出，均逐位等于 V。
+
+H7×73397 的 NCU 中，缩幅 FP32、缩幅 FP16 无上限、缩幅 FP16 160 三路活跃 warp/子分区均约 2.98，发射活跃率分别为 43.24%、51.56%、53.57%，动态指令分别为 31.05B、35.80B、35.73B。独立 FP32 PV 160 的发射活跃率为 47.11%，动态指令 33.08B。FP16 配置的主核重放变快，完整调用由逐形状配对确定。证据 `build/xqt-vc-attention/r186-{1729,811}.json`、`r186-*.{csv,ncu-rep}` 和 `r186-overflow.log`，19 项专项回归通过。
+
+## R-187 · K64 FP16 PV 的 CTA 宽度和寄存器上限（SM89）
+
+固定 R-186 的 V 缩幅与 FP16 局部分子，测试 3、5、6 warp 和 4 warp/128 寄存器，对照同源 4 warp/160。种子 314、2718 各测 H8×4096/4097/8193/32768/32769 与 H7×73397/73408。四个候选在 56 组配对中均慢于同轮 4 warp/160。六条 VC 路线在所有 84 个配对中均精度胜，对 Sage 的速度胜和双胜为 0/84。4 warp/160 在 H8×4097 的速度为 Sage 的 0.936–0.966 倍。合并 R-186 后，4097 双胜 2/4，速度收益随种子或进程波动。H7 的两种 73K 长度在留出种子中速度为 Sage 的 0.755–0.767 倍。
+
+H7×73397 NCU 显示 3/4/5/6 warp 各版本的活跃 warp/子分区为 2.98/2.98/2.49/2.98，发射活跃率为 52.61%/53.57%/42.28%/50.24%。4 warp/128 的活跃 warp 增至 3.97，发射活跃率增至 56.01%，反汇编资源报告有 80 字节每线程栈，两个 73K 长度的完整调用慢 8.84%–14.44%。保留 4 warp/160 作为后续对照。19 项专项回归通过。原始数据 `build/xqt-vc-attention/r187-{314,2718}.json` 与 `r187-k64_*.{csv,ncu-rep}`。
+
+## R-188 · FP16 局部分子跨两个 K64 组（SM89）
+
+`--k128-grouped-pv-ablation` 将逐通道 V scale 提升至 256 倍，使 128 项的绝对乘积和仍有 `128×256×1.75=57344` 上界。每组保留两次 K64 峰值和分母更新。第二个 K64 前按新峰值缩放暂存的 FP16 分子，每 128 个 KV 调用一次 FP32 分子更新。最后一个不成对的 K64 直接更新。对照组包含同 V 缩幅的 K64/160，用于对比归约间隔。
+
+种子 1729 覆盖 9 个形状，种子 811 留出复测 H8×2049/4097/32769、H7×73397/73408。两个 K128 候选合计 28/28 对 Sage 精度胜、0/28 速度胜。与同缩幅 K64/160 相比，K128/160 慢 47.03%–66.33%，K128/168 慢 35.63%–53.20%，相对 L2 改变 −0.00060 至 +0.00110 个百分点。H7×73397 的 NCU 中，K64/160 和 K128/160、168 活跃 warp 均约 2.98。K128 的动态指令从 35.73B 增至 39.72B、39.50B，发射活跃率从 53.57% 降至 39.95%、42.46%。此实现的暂存和重标定开销伴随重复的完整调用回退。19 项专项回归通过。数据 `build/xqt-vc-attention/r188-{1729,811}.json` 与 `r188-k{64,128}_v256_r*.{csv,ncu-rep}`。
+
+## R-189 · K64 的 K/V 交错预取（SM89）
+
+`--k64-load-schedule-ablation` 固定 R-186 的 Q64/K64、FP16 局部 PV、V scale 倍数 128、160 寄存器。交错候选使用原两份共享槽，把 K 和 V 分别提交。QK 可与同组 V 的预取重叠，下组 K 可与本组 PV 重叠。覆盖共享重新使用的 CTA 屏障从每 K64 两次增至三次。候选保留原有概率、分母与分子运算顺序。
+
+种子 1729 覆盖 9 个形状，种子 811 复测 H8×2049/4097/32769、H7×73397/73408。14 组全输出逐位一致。交错候选对 Sage 精度胜 14/14、速度胜 0/14，比同源基线慢 7.50%–29.75%。73K 对齐与尾块延迟增加 14.07%–14.50%。H7×73397 NCU 两路活跃 warp 均约 2.98，交错候选动态指令从 35.69B 增至 40.06B，发射活跃率 53.44%→52.61%。本轮结果支持保留同源的 K/V 一起预取对照。19 项专项回归通过。逐种子记录在 `build/xqt-vc-attention/r189-{1729,811}.json`，NCU 报告在 `r189-k64_loads_*.{csv,ncu-rep}`。
+
+## R-190 · K 的矩阵 fragment 读取（SM89）
+
+`--k64-matrix-k-ablation` 固定 Q64、K64、160 寄存器、Horner ExpCast、V 缩幅与 FP16 局部 PV。候选保持 K 代码的原行内次序，通过一次 `ldmatrix.x4` 供给两个相邻的 INT8 QK fragment。对照使用成对的 `ld.shared.v2`。两个种子各测九个形状，覆盖 H8×2048/2049/4096/4097/8193/32768/32769 和 H7×73397/73408。18 组全输出逐位一致，候选精度胜 18/18、双胜 4/18。双胜发生在 H8×2049 两次，以及 H8×4096、4097 各一次。73K 两种长度对同源 VC 均快 1.30%–1.82%，仍只有 Sage 速度的 0.770–0.775 倍。
+
+H7×73397 的动态 LSU 指令 3.84B→3.25B，动态总指令 35.69B→35.16B，活跃 warp/子分区约 2.98。NCU 重放时序方向与完整调用相反，保留完整调用作为速度判定。19 项专项回归通过。数据 `build/xqt-vc-attention/r190-{1729,811}.json` 与 `r190-{pair_load_k,matrix_k}.{csv,ncu-rep}`。
+
+## R-191 · 用 Tensor Core 计算 tile 分母（SM89）
+
+固定 R-190 矩阵 K 候选。每个 K32 tile 让 E4M3 概率和常量 1 做一条从零开始的 FP32 MMA，取两行的和并维持原有 FP32 在线更新。对照逐对解码和四 lane 归约。相对同源对照，18 组全输出都有位差，相对 L2 最大变化约 0.000046 个百分点。候选精度胜 18/18、双胜 4/18，发生于 H8×2049 两次及 H8×2048、4096 各一次。H7×73397 慢 0.24%–3.62%，H7×73408 快 1.41%–1.71%。两种 73K 长度仍落后 Sage，且个别轮次有公共延迟跳变。
+
+H7×73397 NCU 中，总指令 35.16B→32.18B，活跃 warp 约 2.98，发射活跃率 53.74%→48.88%。保留标量分母作为通用对照。19 项专项回归通过。数据 `build/xqt-vc-attention/r191-{1729,811}.json` 和 `r191-{scalar,tensor}_denominator.{csv,ncu-rep}`。
+
+## R-192 · 4 warp 共享两组 query 的 K/V 读取（SM89）
+
+新增显式 Q128 探针，每 warp 的两组 16 个 query 共用 K、V 矩阵 fragment，各自维护在线峰值、分母和 FP32 分子。以同源 4 warp Q64 和专用重写 Q64 为对照。首轮九个形状比较与两个独立的 73K 复测中，39 组全输出均逐位一致。首轮 H7×73397 的 Sage 和多条 VC 路线同时出现 2–3 倍的轮次跳变，该轮保留原始数据并使用两个单独进程复测判定。复测中，Q128 无上限相对原 Q64 每次均慢 3.51%–3.81%，216 上限版本慢约 33%。Q128 的动态总指令 35.16B→33.30B，255 寄存器配 112 B 线程栈，活跃 warp/子分区从 2.98 降至 1.99。216 上限有 272 B 线程栈。保留 Q64 作为 73K 对照。原始记录 `build/xqt-vc-attention/r192-1729.json`、`r192-repeat-{1729,811}.json` 与 `r192-warp_reuse_*.{csv,ncu-rep}`。
+
+## R-193 · 合并 Q/K 量化启动（SM89）
+
+同源 Q64/K64 矩阵 K 版对照两次启动和一次 CTA 网格启动。每个 CTA 仍处理独立的 Q 或 K tile，并保留量化参数和写入地址。Q/K 头数一致时可使用合并路径，GQA 调用原有两次启动。三个种子覆盖 H8×1024/1025/2048/2049/4096/4097/8193/32769，24 组完整输出逐位一致。H8×1025 三次均更快，完整调用相对同源 VC 下降 4.71%–6.80%。其他形状波动较大，部分运行有多条路线共同的绝对延迟变化。测到 H8×4097 在 314 种子双胜，另两个种子速度负。CUDA trace 能核对启动数，但其短形状延迟波动较大。19 项专项回归通过。数据 `build/xqt-vc-attention/r193-{1729,811,314}.json`。
+
+## R-194 · 预打包 SM89 SageAttention（SM89）
+
+目标是让 XQT 自有 INT8 QK / E4M3 PV attention 的完整调用接近 SageAttention 2.2.0，并覆盖 BF16 D128 的不齐尾和 73K 长上下文。固定 RTX 4070 Ti SUPER、SM89、PyTorch 2.14.0+cu130 和上游提交 `eb615cf6cf4d221338033340ee2de1c37fbdba4a`。相同输入、默认 CUDA stream、预热后轮换调用顺序。CUDA events 计时包含量化和预打包的 eager 调用。每条路径预热 12 次，再测 9 轮并取中位数。32K 和 73K 每轮 8 次，其余每轮 30 次。每头采样 128 个 query，与使用全部 K/V 的 FP32 SDPA 对照。公开入口复测的原始轮次、误差和二进制哈希见 `build/xqt-native-sage/public-default.json`，显式同配置对照见 `build/xqt-native-sage/chosen.json`。
+
+实现采用 Q64/K64、每 CTA 4 个 warp，编译时 `__launch_bounds__(128, 3)`；Q、K 为 INT8，V 和概率为 E4M3，online softmax 状态与每个 tile 之间的部分累加为 FP32，tile 内 PV 用有界 FP16 Tensor Core 累加。K 在预处理时按 K tile 做共享量化尺度（K32 共用一尺度），K/V tile 按 MMA 读取布局预打包；每线程一次 `ldmatrix.x4` 读取一对 32 通道片段，概率字节按操作数顺序直接打包。完整 tile 省略逐元素尾部/causal predicate。SASS 确认主核有 `IMMA.16832.S8.S8`、`QMMA.16832.F16.E4M3.E4M3` 和 `LDGSTS.E.BYPASS.128`，即实际发出 INT8/FP8 Tensor Core 与异步搬运指令。NVIDIA Nsight Compute 在同一设备对 H8×8192 默认主核测得 1.356 ms、168 registers/thread、2.87 active warps/SM 子分区、40.99% issue active；原始报告 `build/xqt-native-sage/default-main.ncu-rep`。
+
+公开入口对 H8×2049、H8×8192、H8×8193、H8×32768、H8×32769、H7×73397 的完整调用延迟比依次为 0.764、1.045、1.039、1.058、1.058、1.087，六个形状均达到 1.10 倍门槛。最长形状为 90.085 ms 对 82.873 ms。XQT / Sage 采样相对 L2 依次为 0.037294/0.037382、0.038145/0.038685、0.037996/0.038590、0.038351/0.038735、0.038325/0.038801、0.038944/0.039032。最大绝对误差在六个形状中的四个略高于 Sage。
+
+量化分组消融覆盖 4/16/32/64 行：K64 共用尺度提高 73K 速度，但误差略高于 Sage；K32 在保留相对精度优势时达到六形状速度门槛，故作为默认。拒绝 K128、Q128 和 FP32 累加：代表性 73K 对照明显变慢；旧 XOR-only 共享布局、无预打包、Q32 与更高 occupancy 也未达到更佳的全调用结果。K tile 尺寸 64、Q tile 64、K 量化分组32及预打包布局适用于已覆盖的 SM89 D64/D128、FP16/BF16 推理；公开包装在非 SM89、非支持维度、非连续/空输入和启用梯度时拒绝执行。测试包括 GQA、causal、奇数长度、零输入、CUDA stream/graph 及 60000 大幅值等权重归一化边界；`tests/kernels/test_sage_attention_sm89.py` 与 backend routing 共 26 项通过。数据和 profiler 产物保留于 `build/xqt-native-sage/`。
+
+## R-195 · 两个 K32 tile 共用一次分母 warp 归约（SM89）
+
+固定 R-190 MatrixK、K64、Q64、4 warp、MatrixV、Horner ExpCast、V×128 缩幅、FP16 局部 PV 与 160 寄存器上限。针对两个 K32 tile 共用同一个 K64 峰值，将 `prepare_probability` 得到的两个 lane-local FP32 分母部分和先相加，再做一次 `sum4`；原实现对每个 tile 各自 `sum4` 后再更新分母。PV 分子更新、ExpCast 编码与峰值更新不变。与同源码、同构建配置的分母分开归约候选及固定官方 SageAttention v2.2.0 默认 SM89 CUDA 路线做完整 eager 调用对照；相同 BF16 输入，FP32 math SDPA 抽样误差每头取 128 个 query。
+
+种子 1729 覆盖 H8×1025/2048/2049/4096/4097/8193/32768/32769 和 H7×73397/73408；种子 811 复测 H8×1025/2049/4097/32769 与 H7 两个 73K 长度；314 复测 H8×1025/2049/4097 和 H7 两个 73K 长度；93、2718 复测 H8×32769 与 H7 两个 73K 长度。五个种子中，73K 共 10 组完整调用全部快于未折叠对照 1.04%–1.32%，但 Sage/候选延迟比仅 0.7823–0.7845，故长序列没有对 Sage 的双胜。73K 相对未折叠候选的相对 L2 变化为 −0.000010 至 +0.000013 个百分点；10 组对 Sage 都是相对 L2 胜、速度负。
+
+短形状中 H8×1025 的 Sage/折叠候选为 1.236–1.559×（3 个种子均双胜），H8×2049 为 1.036–1.158×（3 个种子均双胜）。然而折叠相对未折叠候选的 1025 延迟变化跨种子为 −11.98%、+5.15%、+17.42%，说明不能仅凭这项小消融建立 1025 派发。H8×4097 在 3 个种子中有 2 次速度及精度双胜，Sage/候选为 0.998–1.027×，仍在测量波动边缘。加入全输出逐位检查后的 11 个配对均存在 BF16 位差。首测和首颗留出种子仅记录抽样精度，没有逐位字段。
+
+H7×73397 NCU：总动态指令 35.160B→34.828B，FMA 指令 15.574B→15.427B，寄存器同为 160，活跃 warp/子分区 2.984→2.983，eligible warp 0.887→0.890，issue active 53.74%→54.02%。归约折叠减少约 0.94% 总指令；该微架构变化与完整调用 1.04%–1.32% 的长序列小幅收益方向一致。仅保留为候选，不更改默认派发；需要按形状单独判定，当前短序列的 Sage 双胜和 73K 的持续回退不能合并成一个全局结论。默认 SM89 VC 专项回归使用独立 `XQT_KERNEL_CACHE` 目录，19 项通过。环境、上游 Sage revision/二进制哈希、源码与候选库 SHA、逐轮计时、相对 L2 和 bitwise 字段见 `build/xqt-vc-attention/r195-{1729,811,314,93,2718}.json`；NCU 原始报告和 CSV 为 `r195-{separate_k32_denominator,folded_k64_denominator}.{ncu-rep,csv}`。
+
+## R-196 · K64 分母的跨 lane 求和延到输出端（SM89）
+
+固定 R-195 的折叠分母版本。按 [FlashAttention-2 的在线 softmax 递推](https://arxiv.org/abs/2307.08691)，每行的 FP32 分母在加入新权重前乘同一个峰值修正因子。候选让四个 lane 各自维护部分分母，输出时归约一次。K64 路径和剩余 K32 tile 使用各自的 lane-local 权重和。两版保留同样的 ExpCast、PV 和峰值计算，FP32 加法顺序不同。
+
+种子 1729、811 各测 11 个 BF16 D128 非因果形状，包含 H8×1025/2048/2049/4096/4097/8192/8193/32768/32769 与 H7×73397/73408。延后版相对固定 Sage v2.2.0 默认 CUDA 的相对 L2 胜 22/22、完整调用双胜 5/22。相比同轮 R-195 折叠版，22 组 BF16 输出均有位差，抽样 L2 最大变化约 0.000021 个百分点。73K 四组全部慢 0.46%–2.34%，32K 四组全部慢 0.51%–1.62%。两个中短序列种子在 2048 上均有提升，但仍落后 Sage，其他形状无稳定提速。
+
+H7×73397 NCU 总动态指令从 34.83B 降到 34.57B，160 寄存器和每子分区约 2.98 个活跃 warp 保持相近。eligible warp 从 0.890 降到 0.873，issue active 从 54.01% 降到 52.51%。完整调用复测支持继续使用 K64 内归约。原始数据 `build/xqt-vc-attention/r196-{1729,811}.json`，计数见 `r196-{folded_k64_denominator,late_k64_denominator}.{csv,ncu-rep}`。
+
+## R-197 · 寄存器直连 ExpCast 概率和预排 V（SM89）
+
+固定 R-195 K64 折叠分母、FP16 局部 PV 和矩阵 K。将每个 16-token 半块的 V 从连续顺序改为 `[0,1,8,9,2,3,10,11,4,5,12,13,6,7,14,15]`，ExpCast 概率直接按同一顺序在各 lane 打包成 MMA A 操作数。候选移除概率的共享内存写回、矩阵读取及配对 tile 之间的 warp 屏障。以上布局仅用于 MatrixV 实例，保留其他入口采用的 V 布局和概率路径。
+
+RTX 4070 Ti SUPER、BF16 D128 非因果，种子 1729、811、314、2718、93、2026 共 48 组。候选全输出与折叠分母对照 48/48 逐位一致，对官方 Sage v2.2.0 默认 CUDA 相对 L2 胜 48/48，速度与精度双胜 19/48。表中加速比为同轮 Sage 完整调用延迟除以 VC 完整调用延迟。
+
+| 形状 | Sage/VC | 双胜 |
+| --- | ---: | ---: |
+| H8×1025 | 1.208–1.570× | 4/4 |
+| H8×2048 | 0.847–0.947× | 0/4 |
+| H8×2049 | 1.098–1.193× | 4/4 |
+| H8×4096 | 0.972–1.055× | 5/6 |
+| H8×4097 | 1.003–1.071× | 6/6 |
+| H8×8192 | 0.850–0.878× | 0/2 |
+| H8×8193 | 0.867–0.880× | 0/6 |
+| H8×32768 | 0.805–0.815× | 0/2 |
+| H8×32769 | 0.819–0.829× | 0/2 |
+| H7×73397 | 0.788–0.794× | 0/6 |
+| H7×73408 | 0.779–0.799× | 0/6 |
+
+73K 尾块的六次完整调用比同轮折叠分母对照快 0.33%–2.20%。对齐形状五次更快，一次慢 0.23%。H8×4097 最小领先约 0.33%，目前作为有边界的候选保留。H8×1025 与 H8×2049 虽均快于 Sage，寄存器直连相对同源共享缓冲对照仍有回退。
+
+H7×73397 NCU 由共享缓冲到寄存器直连的 LSU 动态指令为 3.098B→2.435B，总指令为 34.828B→34.276B，静态共享用量为 19,200→17,152 B/CTA。两版均为 160 寄存器和约 2.98 个活跃 warp/子分区。独立 Sage 重放同形状约 17.407B 总动态指令，内核采用 Q128/K64 和每 warp 32 query；总指令差不能归到单一操作，且重放延迟不作为完整调用加速比。使用隔离缓存通过 19 项默认 VC 回归。数据 `build/xqt-vc-attention/r197-{1729,811,314,2718,93,2026}.json`、`r197-{folded_k64_denominator,register_pv_probability,sage-default}.{csv,ncu-rep}` 及 `r196-r197-{environment,ncu-permission}.json`。
+
+## R-198 · MatrixK 在量化阶段预排共享布局（SM89）
+
+固定 R-197 的寄存器概率和折叠分母，将 K tile 的 16 字节 sector XOR 排列从主核的 `cp.async` 目标地址移到量化写入。两个种子共 14 个形状配对，输出全部逐位一致。相对 Sage 的相对 L2 胜 14/14，双胜 4/14，发生在 H8×2049 和 H8×4097。73K 尾块比同源 VC 快 0.23%–0.68%，对齐形状从慢 0.63% 到快 0.34%。H7×73397 的 NCU 总指令约 34.28B、LSU 约 2.44B，均几乎持平。两个矩形 GQA 样例和四个回退样例逐位一致，19 项专项回归通过。R-197 继续作为基准。数据见 `build/xqt-vc-attention/r198-{1729,811}.json`、`r198-boundaries.log` 和两个 NCU 报告。
+
+## R-199 · 73K 主核逐 PC 动态指令归因（SM89）
+
+对固定 R-197 和官方 SageAttention v2.2.0 默认 CUDA 的 H7×73397 主核分别采集 `SourceCounters`。使用 BF16、D128、非因果、种子 1729 和 NCU 2025.4，每路线选一个主核 launch。计数取 SASS 视图每个 PC 的 `Instructions Executed` 并按 opcode 汇总。在 R-197 配对完整调用中，同一输入为 Sage 80.36 ms、VC 101.69 ms，抽样 FP32 SDPA 相对 L2 为 3.90318% 和 3.87059%。
+
+| 动态 warp 指令 | Sage | VC |
+| --- | ---: | ---: |
+| 全部 | 17.407B | 34.276B |
+| INT8 QK `IMMA` | 1.180B | 1.179B |
+| FP8 PV `QMMA` | 1.180B | 1.179B |
+| `HADD2` | 2.360B | 4.124B |
+| `PRMT` | 0 | 2.726B |
+| `FMUL` | 0.043B | 2.509B |
+| `LDSM` | 0.737B | 1.179B |
+
+两类矩阵指令量接近，额外指令集中在普通算术、打包、取数和控制。`PRMT` 与 `HADD2` 也参与其他阶段，因此逐 opcode 统计不能直接换算成 ExpCast 或分母的耗时。两条路线的 CTA 分别为 4,018 与 8,029，指令约 4.33M 与 4.27M 每 CTA。
+
+固定 Sage 二进制缺少行表。C++17 构建失败后，用同提交、C++20 和 `-lineinfo` 构建归因副本，两个 Sage 二进制的逐 opcode 动态计数相同。完整调用使用已恢复并核对哈希的冻结 Sage。R-197 的 VC 二进制有行表，当前工作树源码哈希与其构建版本不同，此处使用 PC 和 opcode 汇总作为两条路线的共同证据。原始 SASS、重放和哈希见 `build/xqt-vc-attention/r199-{vc,sage,sage-lineinfo}-sass.csv`、`r199-*-source-counters.ncu-rep`、`r199-opcode-summary.json`、`r199-sage-lineinfo-build-preflight.json` 与 `r199-sage-restored-and-profile.sha256`。
+
+## R-200 · 寄存器概率路径的 FP16 局部求和（SM89）
+
+固定 R-197 的 ExpCast、PV 和折叠分母，将四对 FP8 概率解码后的局部求和改为平衡 half2 树，之后仍以 FP32 完成跨 lane 和在线分母更新。沿用 R-157 的 `DEN_TREE=2`，对照同源 R-197 和冻结的 Sage 默认 CUDA。三个种子共 26 组，全部比同源 VC 快 0.60%–7.04%，73K 六组快 1.55%–1.66%。相对 Sage 精度胜 26/26、双胜 10/26。与同源 VC 的 L2 变化在 −0.000039 至 +0.000072 个百分点间。73K 的 Sage/候选完整调用比为 0.8006–0.8027×。NCU 总指令由 34.28B 降至 32.77B，FMA 管线由 15.39B 降至 13.92B，驻留相近。保留为后续探针基准。原始数据 `build/xqt-vc-attention/r200-{1729,811,314}.json` 和 `r200-register_*.{csv,ncu-rep}`。
+
+## R-201 · 四个 ExpCast 码直接打包（SM89）
+
+固定 R-200，在完成各 pair 的 Horner 和钳位之后用一次 `PRMT` 提取四个字节。分母继续按照 R-200 的顺序处理。两个种子共 14 组，输出全部逐位一致，对 Sage 精度胜 14/14、双胜 6/14。H8×2049 比同源 R-200 快 3.37%–3.48%，73K 四组慢 0.19%–0.34%。NCU 总指令 32.77B→32.65B，活跃 warp 约 2.98。保留短形状候选，长形状沿用 R-200。19 项专项回归通过。数据为 `build/xqt-vc-attention/r201-{1729,811}.json` 和 `r201-{register_half2_denominator,expcast_pack4}.{csv,ncu-rep}`。
+
+## R-202 · INT8 K 每 32 个 token 共享尺度（SM89）
+
+固定 R-200 的 ExpCast、FP8 PV 和分母，将每 token 的 K 尺度改成每 K32 一份，并使用单一 tile 尺度加载。两个种子共 22 组，候选相对 Sage 精度胜 14/22、速度胜 6/22、双胜 3/22。H7×73397/73408 四组比同轮逐 token K 快 3.09%–3.14%，完整调用速度为 Sage 的约 0.825×，种子 1729 的两个 73K 形状相对 L2 高于 Sage。H8×32768/32769 的四组相对 L2 都更低，完整调用依然慢于 Sage。用 R-203 验证中间分组。数据为 `build/xqt-vc-attention/r202-{1729,811}.json`。
+
+## R-203 · INT8 K 每 8/16 个 token 共享尺度（SM89）
+
+固定 R-200 的寄存器概率、ExpCast、FP8 PV 与 FP32 在线分子和分母。使用全局尺度读取测试 K8、K16，并在同一进程加入逐 token K、K32 和冻结的 SageAttention v2.2.0 默认 CUDA。BF16 D128 非因果，种子 1729、811、314，每个种子覆盖 H8×2049/4097/8193/32769 与 H7×73397/73408。完整 eager 调用计入量化准备，精度相对 FP32 math SDPA 的每头 128 个 query。
+
+K8/K16 相对 Sage 的精度胜分别为 12/18、10/18，速度胜为 4/18、6/18，双胜均为 3/18。73K 六组中 K8/K16 相对逐 token 路线均慢 0.15%–0.43%。同轮 K32 在 73K 快 2.95%–3.26%，相对 Sage 速度为 0.825–0.828×，精度负 4/6。H7×73397 的 NCU 动态指令从逐 token 的 32.765B 降至 K8/K16 的 31.865B 和 K32 的 30.906B。每子分区活跃 warp 约 2.98，发射活跃率从 52.01% 降至 50.05%/50.04%/50.52%。保留逐 token K 为长序列对照。19 项专项回归通过。证据见 `build/xqt-vc-attention/r203-{1729,811,314}.json`、`r203-register_*.{csv,ncu-rep}` 与 `r203-regression.log`。
+
+## R-204 · INT8 K4 尺度的全局读取与异步搬运（SM89）
+
+沿用 R-203 的形状和测量口径，取种子 1729、811。K4 的两个候选使用同一量化，分别在评分时读取全局尺度，或和 K 一起将尺度异步搬至共享内存。两条 K4 路线的 12 组完整输出全部逐位一致。全局 K4、异步 K4、逐 token 对照相对 Sage 的精度胜分别为 11/12、11/12、12/12，双胜为 4/12、3/12、4/12。
+
+| 形状 | 逐 token Sage/VC | 全局 K4 Sage/VC | 异步 K4 Sage/VC |
+| --- | ---: | ---: | ---: |
+| H8×2049 | 1.230–1.234× | 1.208–1.220× | 1.210–1.219× |
+| H8×4097 | 1.046–1.055× | 1.024–1.040× | 0.998–1.017× |
+| H8×8193 | 0.894–0.900× | 0.886–0.887× | 0.873–0.879× |
+| H8×32769 | 0.846–0.847× | 0.847–0.848× | 0.830–0.833× |
+| H7×73397 | 0.800–0.801× | 0.803–0.805× | 0.795–0.796× |
+| H7×73408 | 0.801–0.801× | 0.804–0.805× | 0.793–0.795× |
+
+全局 K4 在 73K 相对逐 token 快 0.37%–0.52%，四组相对 L2 均上升，H7×73408 在种子 1729 的 L2 比 Sage 高 0.00174 个百分点。异步 K4 在 73K 比同源全局 K4 慢 1.06%–1.31%。H7×73397 的 NCU 显示全局、异步 K4 分别执行 32.160B、32.251B 条动态指令，LSU 为 2.362B、2.435B，发射活跃率 51.23%、50.86%，每子分区活跃 warp 均约 2.98。异步搬运没有降低测得的总指令或 LSU 指令。继续以 R-200 逐 token K 作为精度稳健的长序列对照。19 项专项回归通过。证据为 `build/xqt-vc-attention/r204-{1729,811}.json`、`r204-register_*.{csv,ncu-rep}` 与 `r204-regression.log`。
+
+## R-205 · 寄存器 ExpCast 的提前截零与四码打包（SM89）
+
+`--k64-register-expcast-clip-ablation` 在 R-200 的 Q64/K64、逐 token INT8 Q/K、MatrixK/MatrixV、FP8 PV 和 FP32 在线分子与分母上交叉测试 R-150 提前截零与 R-201 四码打包。Horner 的输入下限从 −16 提到 −15，二次式在 −15 产生零码，省去写码后的非负钳位。两种 Horner 路线沿用 `P≤256` 的 FP16 局部 PV 上界。固定 Sage v2.2.0 默认 CUDA，种子 1729、811，各测 H8×2048/2049/4096/4097/8193/32769 与 H7×73397/73408，完整调用包含准备阶段，每头用 128 个 query 对照 FP32 math SDPA。
+
+四码打包、提前截零、组合三个候选的 48 组输出全部与控制逐位一致。每条路线均精度胜 16/16。控制、四码打包、提前截零和组合分别双胜 5/16、6/16、3/16、6/16。H8×2048 的组合版双胜 2/2，为 Sage 的 1.008–1.028×，比同轮控制快 7.27%–10.89%。H8×4096 的四码打包版双胜 2/2，为 1.021–1.063×。H8×4097 的控制双胜 2/2，三个候选均比同轮控制慢。73K 四组中，提前截零慢 0.67%–0.91%，组合慢 0.25%–0.61%，同轮最快为控制的 0.803–0.805× Sage。对齐形状的短序列候选证据来自两个种子，继续用 R-200 对照长序列。
+
+H7×73397 的 NCU 总动态指令按上述路线顺序为 32.765B、32.654B、32.249B、32.065B，活跃 warp/子分区均约 2.98。加入提前截零的两路发射活跃率约 50.49%，控制为 51.96%。重放和完整调用对长序列的排序有差异，采用后者判定速度。19 项专项回归通过。数据见 `build/xqt-vc-attention/r205-{1729,811}.json`、`r205-*.{csv,ncu-rep}` 和 `r205-regression.log`。
+
+## R-206 · Warp 投票跳过未变化的在线峰值归约（SM89）
+
+`--k64-register-peak-vote-ablation` 在 R-200 的 K64 MatrixV 路径中检查整 warp 的 lane 局部峰值是否都严格低于所属行的在线峰值。成立时重标定为 1 并跳过两行的跨 lane 归约。其余输入走原有峰值更新。ExpCast、FP8 PV 和分母计算保持相同。种子 1729、811 各测 H8×2049/4097/8193/32769 和 H7×73397/73408，以冻结的 Sage 默认 CUDA 和 FP32 math SDPA 为基线。
+
+候选的 12 组完整输出均与控制逐位一致，均精度胜 Sage。额外逐位检查覆盖 BF16 的等权全 1 输出、单调峰值、GQA、矩形尾块、较大分数差和 FP16 路径。候选双胜 2/12，均在 H8×2049，控制双胜 4/12。H8×4097 候选慢 4.41%–5.60%，H7×73397 慢 2.60%–2.80%，H7×73408 慢 1.50%–2.79%。H7×73397 的 NCU 总动态指令 32.765B→32.179B，发射活跃率 51.95%→48.80%，两版均为 160 寄存器和约 2.98 活跃 warp/子分区。继续使用原峰值更新。19 项专项回归通过。原始数据为 `build/xqt-vc-attention/r206-{1729,811}.json`、`r206-register_*.{csv,ncu-rep}`、`r205-r206-boundary.log` 与 `r206-regression.log`。
+
+## R-207 · 在预打包 K64 流水线中使用 ExpCast（SM89）
+
+用 R-194 的 Q64/K64 预打包 K/V 流水线构建隔离探针。保留 INT8 QK、K 去均值、FP8 PV、FP16 局部 PV 与 FP32 在线累加。把直接指数加 E4M3 转换换成 R-205 的二次 ExpCast、提前截零与四码打包，并从解码后的概率计算 FP32 在线分母。K32 共享尺度两路使用同布局，逐 token K 探针用于恢复精度。对照冻结的 SageAttention v2.2.0 和 R-200 同源 VC。种子 1729、811，各测 H8×2049/4097/8193/32769 及 H7×73397/73408。完整 CUDA event 计时覆盖整个 eager 调用，精度相对每头抽取 128 个 query 的 FP32 math SDPA。
+
+预打包逐 token K ExpCast 对 Sage 精度胜 12/12，双胜 4/12，出现在 2049 和 4097。73K 比同轮 R-200 快 6.13%–6.54%，为 Sage 的 0.859–0.862×。预打包 K32 ExpCast 在 73K 为 0.889–0.912×，四组有两组精度负。固定 K32 布局时，直接指数版在 73K 为 0.922–0.927×，总指令为 23.078B，切到 ExpCast 和解码分母后为 28.089B。逐 token ExpCast 为 29.709B，R-200 为 32.765B。四路活跃 warp/子分区均约 2.98。这里同时更换了概率编码和分母计算，指令差不代表单独编码成本。预打包逐 token ExpCast 保留为长序列候选。源码、基准、逐种子数据和 NCU 报告在 `build/xqt-vc-attention/r207/`。
+
+## R-208 · 预打包 ExpCast 的 K 尺度粒度与仿射映射（SM89）
+
+固定 R-207 预打包流水线、输入与计时口径。用二次 ExpCast 对照逐 token、每 4 token、每 8 token 的中心化 K 量化，再独立测试逐 token K 上移除二次项的单段仿射 ExpCast。逐 token 二次、K4 二次、K8 二次和逐 token 仿射的精度胜分别为 12/12、11/12、9/12、0/12，双胜为 4/12、3/12、3/12、0/12。73K 上逐 token 二次四组均精度胜，相对 R-200 快 5.40%–7.03%。K4 在 73K 精度胜 4/4，但两组误差优势仅约 0.0005、0.0002 个百分点，且完整调用四组都慢于逐 token 二次。仿射在 73K 达到 0.872–0.922× Sage，相对 L2 高 0.279–0.323 个百分点。保留逐 token 二次 ExpCast 作为稳健长序列对照。探针源码和逐种子数据在 `build/xqt-vc-attention/r208/`。
+
+## R-209 · 预打包 ExpCast 的 Tensor Core 分母（SM89）
+
+固定 R-207 布局与二次 ExpCast。在每 K64 组中用两条从零起算的 FP8 MMA，将概率与全 1 操作数相乘，取每行权重和并独立加至 FP32 在线分母。原路径从 E4M3 解码，用 half2 树求 lane 内局部和，在输出端跨 lane 合并。种子 1729、811 各测六个形状，与同源逐 token/K32 对照和冻结 Sage 同进程计时。
+
+逐 token Tensor Core 版精度胜 12/12、双胜 4/12。73K 相对 Sage 为 0.811–0.869×。K32 Tensor Core 版的 73K 为 0.899–0.932×，与同源 half2 分母相比四组都更短，仍有两组精度负。H7×73397 的 NCU 显示逐 token 总动态指令 29.709B→28.051B，发射活跃率 51.76%→48.91%。K32 总动态指令 28.088B→26.283B，发射活跃率 50.59%→50.03%。活跃 warp 都约为 2.98。合成形状的数值变化源于局部归约次序，每条路线以自己的 FP32 SDPA 误差判定。探针和逐轮证据在 `build/xqt-vc-attention/r209/`。
+
+## R-210 · 预打包 Tensor Core 分母与 K 尺度粒度（SM89）
+
+固定 R-209 的 Tensor Core 分母和二次 ExpCast，逐 token、K4、K8、K16、K32 共五条尺度路线同轮比较。种子 1729、811 各测 H8×8193/32769 和 H7×73397/73408。逐 token 和 K4 均精度胜 8/8，73K 的 Sage/VC 分别为 0.864–0.870× 和 0.850–0.853×。K8/K16/K32 在 73K 均精度胜 2/4，速度比最高分别为 0.899×、0.915×、0.929×。K32 在 H8×8193 的种子 811 以 1.017× 双胜，种子 1729 则为 0.986×。H8×32769 和两个 73K 形状速度胜均为 0/2。探针和逐轮数据在 `build/xqt-vc-attention/r210/`。
+
+## R-211 · Q128/K64 调度中的 ExpCast 与局部分母（SM89）
+
+在隔离的 SageAttention v2.2.0 源码副本中保留原准备阶段、INT8 QK、Q128/K64 调度和 FP16 局部 PV。在主核中比较原指数路线与二次 ExpCast。ExpCast 的两条路线分别以 CUDA Core 解码求和和以 FP8 MMA 乘全 1 求和。首次实现把 FP8 MMA 的整行分母又做了四 lane 归约。移除重复归约后，直接把在线分母传回 FP8 MMA 累加仍使 H7×73397 的输出范数达到 FP32 参考的约 2.25 倍。修正版在每个 K64 从零计算分母并以标量 FP32 更新在线和。原指数控制的 12 组完整输出均与冻结 Sage 逐位一致。
+
+修正版 Tensor Core 路线在两个种子、六个形状共 12 组中精度胜 2/12，速度胜与双胜均为 0/12。两种 73K 长度为 Sage 的 0.936–0.960×。H7×73397 的种子 1729 中，相对 L2 低约 0.0032 个百分点，种子 811 高约 0.0315 个百分点。两条 ExpCast 和控制均分配 255 个寄存器，Tensor Core 分母版本线程栈为 56 B。证据见 `build/xqt-vc-attention/r211/`。
+
+## R-212 · Q128 的单位重标定跳过与 V 量化范围（SM89）
+
+固定 R-211 的逐 tile Tensor Core 分母。对照逐行使用 warp 投票跳过单位 PV 重标定，以及把 V 的 E4M3 范围从 2.25 提至 3.0 或 3.5。两个种子各测 H8×4097/32769 与 H7×73397/73408。首次位级门槛捕获输出位差，重跑记录了完整输出位级标志和独立精度值。单独跳过重标定在 8/8 组都出现位差，73K 的采样相对 L2 按输出精度显示基本相同，四组完整调用均变慢。V 范围 3.0 和 3.5 在 73K 各精度胜 2/4，命中的种子不同，速度胜均为 0/4。复现和原始结果见 `build/xqt-vc-attention/r212/`。
+
+## R-213 · Q128 的 half2 分数与 V 范围交叉（SM89）
+
+固定 R-211 调度和每 K64 从零开始的 Tensor Core 分母，交叉比较两种分数计算（FP32 差值后转 half2 和 half2 绝对分数及差值）与两种 V 范围（2.25 和 3.0）。两个种子各测 H8×4097/32769 和 H7×73397/73408。H7×73397 的种子 1729 中，FP32 分数、V 范围 3.0 达到 1.0007×，相对 L2 低约 0.0192 个百分点。相同形状在种子 811 中为 0.9563×，相对 L2 高约 0.0346 个百分点。73K 共八组 half2 对照的速度均低于各自同轮的 FP32 分数版本。FP32 分数、V 范围 3.0 的 H7×73408 两组为 0.959–0.960×，精度一胜一负。原始结果和隔离探针在 `build/xqt-vc-attention/r213/`。
+
+## R-214 · Q128 ExpCast 中融合 PV 重标定（SM89）
+
+固定 R-211 的 Q128/K64、二次 ExpCast、每 K64 从零开始的 FP32 分母和 FP16 局部 PV。将在线分母更新得到的重标定因子延迟到每个 V channel 的 FP16 MMA 解码处，避免在每个 K64 后遍历所有 PV accumulator。通过两个独立的 V 量化范围测试验证。R-214 只记录采样相对 L2。两个相同 V 范围的实现所报精度一致。融合版 73K 为 Sage 的 0.954–0.956×，四组均慢于同轮未融合路线。原始代码和逐种子结果在 `build/xqt-vc-attention/r214/`。
+
+## R-215 · Q128 ExpCast 的按 channel 流式 PV（SM89）
+
+固定 R-214 的融合重标定，将四个 V channel fragment 在同一次循环中读取和更新，减少中间 PV 状态的重复遍历。候选 12 组输出与融合控制逐位一致，资源报告仍为 255 registers/thread。逐通道流式 PV 的 Sage/VC 比在 H7×73397 为 0.9494–0.9518×，在 H7×73408 为 0.9480–0.9514×，四组都慢于同轮融合控制。该布局没有改变 Q128 的驻留上限，未晋级。数据在 `build/xqt-vc-attention/r215/`。
+
+## R-216 · Q128 ExpCast 的半精度分数编码偏移（SM89）
+
+固定 Q128/K64 ExpCast 和逐 K64 FP32 分母，测试把编码前的分数整体偏移 +0.50、+0.75 和 −0.25 个 log2 单位，同时保留概率解码和分母。偏移会改变 E4M3 概率，三种偏移及附加 V 范围的 32 组相对 L2 均高于 Sage，最大差约 0.24 个百分点。原始结果在 `build/xqt-vc-attention/r216/`。
+
+## R-217 · Q128 ExpCast 的整数余数替代 floor（SM89）
+
+在二次 ExpCast 的 half2 fractional 部分，用 Binary16 的整数区间性质以加偏置、减偏置和绝对值替代 `floor`。两种实现 16 组结果逐位一致。未加偏移的候选在 73K 四组完整调用均比同轮 `floor` 版快 0.52%–0.66%，相对 Sage 为 0.954–0.956×。4K 的收益方向随种子变化。逐种子结果在 `build/xqt-vc-attention/r217/`。
+
+## R-218 · 融合 K 去均值与逐线程 INT8 量化（SM89）
+
+复刻官方 SageAttention 的逐线程量化布局，将 `K - mean(K)` 和 per-thread INT8 K 量化放进同一个 Triton kernel。Q 量化继续使用官方逐线程 kernel。两套准备路径的 Q/K INT8 码、scale，以及相同主核的最终输出在 12 组中逐位一致。两个种子各测 H8×2049/4097/8193/32769 与 H7×73397/73408。融合准备路径在 H7×73397/73408 的 Sage/VC 比为 0.957–0.962×，精度与同轮未融合路线相同。完整代码和证据见 `build/xqt-vc-attention/r218/`。默认派发未改。
+
+## R-219 · Q128 同配置重复进程测量（SM89）
+
+复测 R-218 的原 Q128 调度和四条对应路线。源文件中的额外模板形参未用于 CUDA 路线。两颗种子下融合准备版的 73K 完整调用为 Sage 的 0.959–0.962×。此轮作为重复进程证据计入，不作为新调度取舍。原始结果在 `build/xqt-vc-attention/r219/`。
+
+## R-220 · Q64/Q128 与每 warp 16/32 query 交叉（SM89）
+
+固定 K64、ExpCast、局部 Tensor Core 分母和融合 K 准备。种子 1729、811 覆盖 H8×2048/2049/4097/8193/32769 与 H7×73397/73408。固定 warp 宽度时，Q64 与 Q128 两侧 28 个输出对逐位一致。改变每 warp 的 query 数同时改变 Q 量化组。Q64/16 在 H8×2049 两次双胜，速度为 Sage 的 1.284–1.323×，相对 L2 低 0.0025–0.0103 个百分点。73K 完整调用中 Q128/32 为 0.958–0.961×，Q64/32 为 0.912–0.915×，两条每 warp 16 query 路线为 0.883–0.888×。资源报告显示前两条每 warp 32 query 路线均消耗 255 寄存器，每 warp 16 query 的 Q64/Q128 降至 174/178，栈降至零。原始证据在 `build/xqt-vc-attention/r220/`。
+
+## R-221 · Q128 的寄存器上限（SM89）
+
+固定 R-220 长形状最快的 Q128/32，测试上限 240、224、168，使用 255 对照。两个种子各测 H8×8193/32769 与 H7×73397/73408。三种上限共 24 组对照全部逐位一致。73K 中 255/240/224/168 版本的 Sage/VC 速度比分别为 0.961–0.965×、0.954–0.957×、0.900–0.904×、0.524–0.526×。224/168 版本的线程栈分别为 136 B 和 568 B。数据在 `build/xqt-vc-attention/r221/`。
+
+## R-222 · 按通道选择 E4M3 V 的量化尺度（SM89）
+
+固定 R-218 主核。对每个 V 通道取全序列最大绝对值，从 2.25 到 3.5 每隔 0.25 选择一个 E4M3 目标范围。选择依据是采样原始 V 的重建平方误差。固定 2.25 的同实现对照与上游固定 2.25 完整输出存在位差，独立报告精度。自适应范围在 12 组中精度胜 8/12，双胜 2/12，均在 H8×4097，速度为 1.019–1.025×。H7×73397 两个种子相对 L2 低 0.0140–0.0141 个百分点，H7×73408 高 0.0030–0.0056 个百分点。两种 73K 长度的完整调用为 0.957–0.960× Sage。数据在 `build/xqt-vc-attention/r222/`。
+
+## R-223 · 用 FP16 正常数的低位写入 ExpCast 编码（SM89）
+
+对未偏移 Horner 码，比较乘 FP16 最小次正规数与在 FP16 中加 1024 后取低字节。正常数在 `[1024,1144]` 的间隔为 1，最低字节给出最近偶数舍入后的码。分别以 `floor` 和最近整数余数两种 Horner 计算方式对照。两个种子的 16 组完整输出逐位一致。73K 最近整数余数加正常数舍入版相对同轮最近整数余数乘法版快 0.30%–0.43%，为 Sage 的 0.962–0.965×。四条路线 73K 都仅精度胜 1/4。数据在 `build/xqt-vc-attention/r223/`。
+
+## R-224 · Q128 改用逐行 Q 量化（SM89）
+
+将 Q 的分组尺度从每四行一份改为每两行或每行一份。在同一 ExpCast 计分路径中按行载入尺度，另保留四行一份用于测量反量化顺序的影响。新顺序的四行版本在所测八组中均存在位差，采样相对 L2 变化不超过 0.00015 个百分点。逐行路线的精度胜由同轮上游 Q 分组的 1/8 提高到 5/8，其中 73K 从 1/4 到 2/4。逐行路线的 73K 为 Sage 的 0.945–0.946×，原分组为 0.959–0.960×。数据在 `build/xqt-vc-attention/r224/`。
+
+## R-225 · Q128 异步搬运的两个 K/V 共享槽（SM89）
+
+固定 R-223 最近整数余数和正常数写码，使用两份 K/V 槽并合并提交，同一 tile 的 QK 与 PV 使用同一个槽。存储用量从 32 KiB 增至 48 KiB，循环用一次公共等待/屏障消费下一槽，保留末两块的原 score 缩放次序。两个种子各六个形状的基准输出 12/12 逐位一致。H8×32769 两次相对同轮单槽分别快 0.73%、0.65%，73K 四组均更慢，降幅受 H7×73408 种子 1729 的轮次波动影响。V 范围 3.0 双缓冲版在两颗种子共双胜 3/12，73K 速度胜 0/4。数据在 `build/xqt-vc-attention/r225/`。
+
+## R-226 · 用分段线性项校正 ExpCast（SM89）
+
+固定 R-223 正常数写码，将二次校正换为 `-c*abs(x-round(x))`，测试 `c=1.50/1.75/2.00`。两个种子各测 8K、32K 尾块和两种 73K，三条候选相对 Sage 精度共胜 0/24。1.50 对 8K 两次有速度胜，73K 对齐种子 811 的同轮控制已为 1.004×，需保留这一轮公共波动。候选 73K 的相对 L2 高于 Sage 0.022–0.048 个百分点，完整调用双胜仍为零。数据在 `build/xqt-vc-attention/r226/`。
+
+## R-227 · 正常数写码移植到原生 VC 寄存器概率路径（SM89）
+
+`--k64-register-expcast-round-ablation` 在 R-205 的四码打包与提前截零上改用 R-223 的正常数舍入。留出种子 314、2718 各测八个形状，候选 16 组完整输出逐位一致。候选对 Sage 精度胜 15/16，双胜 5/16。H8×2048 的组合版在两个留出种子均未双胜。73K 的正常数写码版为 Sage 的 0.792–0.800×，相对次正规数写码方向随形状变化。H7×73397 的两个写码版本均为 159 寄存器、32.065B 动态指令和约 50.50% 发射活跃率。19 项专项回归通过。数据见 `build/xqt-vc-attention/r227-{314,2718}.json` 及同目录 `r227-register_*.{csv,ncu-rep}`。
+
+## R-228 · 分段线性 ExpCast 与 V 尺度搜索（SM89）
+
+在 R-226 中交叉测试二次、分段线性 ExpCast 和 R-222 的 V 尺度搜索。种子 1729、811、314 各测 H8×8193/32769 与 H7×73397/73408。分段线性加尺度搜索在 73K 六组相对 L2 都高于 Sage。二次路线加尺度搜索在 H7×73397 精度胜 3/3、H7×73408 精度胜 1/3。两条组合路线在 73K 的完整调用分别为 Sage 的 0.968–0.973× 与 0.960–0.963×。数据在 `build/xqt-vc-attention/r228/`。
+
+## R-229 · ExpCast 用 32 桶常量表修正编码（SM89）
+
+用 32 个分数桶和单个寄存器位图替代 Horner 校正，分别用二次项和指数参考生成位图。种子 1729、811 各测 H8×8193/32769 与 H7×73397/73408。两条位图路线合计 16 组均慢于同轮 Horner，且精度胜和双胜均为 0/16。73K 为 Sage 的 0.929–0.932×。数据在 `build/xqt-vc-attention/r229/`。
+
+## R-230 · 每个 warp 只投票一次的 PV 重标定（SM89）
+
+把每个 K64 的在线分子重标定移到概率打包之后，并对照始终缩放与 warp 投票跳过全部单位因子。八个形状与种子配对中，始终缩放 8/8 逐位一致，跳过版 8/8 存在位差，采样相对 L2 基本一致。H7×73397/73408 四组的跳过版比原路径快 0.30%–0.57%，为 Sage 的 0.966–0.969×，精度胜 1/4。H7×73397 NCU 的发射活跃率由 37.81% 到 40.27%，动态指令由 20.614B 到 21.705B，LSU 指令由 1.201B 到 1.274B，活跃 warp/子分区均约 1.99。用完整调用判定速度。数据在 `build/xqt-vc-attention/r230/`。
+
+## R-231 · Q128 的逐通道 V 去均值（SM89）
+
+在 R-230 上测逐通道 V 去均值及输出端补回均值，覆盖 2.25、2.75、3.0 三种 E4M3 目标范围。种子 1729、811 复用 R-230 的形状。三个去均值变体在 73K 的相对 L2 均高于 Sage。探针、冻结上游对照哈希和逐轮数据在 `build/xqt-vc-attention/r231/`。
+
+## R-232 · 补回逐通道 V 量化残差的均值（SM89）
+
+固定 R-231 的 FP8 PV 与二次 ExpCast，量化后以 FP32 求每个 V 通道的平均残差 `mean(V - dequantize(V_fp8))`，在主核归一化后补回。固定范围和自适应范围合计 24/24 精度胜。固定范围 2.25 在 73K 六组相对 L2 低 0.314–0.344 个百分点，完整调用为 Sage 的 0.966–0.968×。种子 1729、811、314，每头均抽取 128 个 query 对 FP32 math SDPA。精度结论限所测 BF16 D128 非因果合成输入。数据在 `build/xqt-vc-attention/r232/`。
+
+## R-233 · 分段线性 ExpCast 与 V 残差补偿（SM89）
+
+固定 R-232 量化及逐通道残差，用 R-226 的 1.50 分段线性和二次 Horner 同轮比较。三个种子各测 H8×2048/2049/4097/8193/32769 与 H7×73397/73408。三条残差路线均精度胜 21/21。二次 Horner 残差版在 H8×2048/2049/4097 分别双胜 2/3、1/3、3/3，其他形状速度胜 0/12。73K 两条分段线性残差路线均慢于同轮二次 Horner，后者为 Sage 的 0.967–0.970×。数据在 `build/xqt-vc-attention/r233/`。
+
+## R-234 · 单次 half2 FMA 的仿射 ExpCast 与 V 残差补偿（SM89）
+
+保持 R-232 的固定范围 V 残差补偿。仿射路线在 FP16 正常数区间用单次 FMA 写码，省去二次校正。三个种子各测 8K、32K 尾块和两种 73K。斜率 8 的两条候选的名义半精度偏置在正常数区间舍入到同一值。两条路线的 73K 加速比范围合计 1.000–1.003×（未取整最小 0.99969×），精度比 Sage 高 0.060–0.081 个百分点。斜率 7.875 的误差进一步升高。记录单次 FMA 的速度边界与误差代价，源码与数据在 `build/xqt-vc-attention/r234/`。
+
+## R-235 · Q128 提前搬运下一块 K（SM89）
+
+将同一个稳态 CTA 屏障和异步 K 搬运移至 QK 完成后、ExpCast 前。二次和仿射候选各有八组完整输出逐位一致。73K 四组中，二次早预取降至 Sage 的 0.939–0.943×，仿射降至 0.983–0.987×，均慢于同轮各自的标准加载顺序。数据在 `build/xqt-vc-attention/r235/`。
+
+## R-236 · 在写码前施加 ExpCast 仿射偏置（SM89）
+
+将 R-234 在 FP16 正常数区间丢失的小数偏置移到 FP32 分数差值中，保持一次 half2 FMA 写码和 R-232 固定 V 残差补偿。种子 1729、811、314 各测 H8×8193/32769 与 H7×73397/73408。119.5 偏置在 12/12 组完整调用快于 Sage，双胜 3/12，其中 H8×8193 为 2/3，H8×32769 为 1/3。73K 六组为 1.008–1.011×，相对 L2 仍高于 Sage 0.006–0.045 个百分点。二次 Horner 残差版在这六组均精度胜，完整调用为 0.966–0.970×。数据在 `build/xqt-vc-attention/r236/`。
+
+## R-237 · 仿射 V 尺度复测与 BF16 Flash SDPA 对照（SM89）
+
+固定 R-236 的候选二进制和冻结 SageAttention v2.2.0 默认 CUDA。加入强制 `FLASH_ATTENTION` 的 PyTorch BF16 SDPA，与二次 Horner + 固定 V 残差、仿射偏置 119.5 + 固定 V 残差、仿射偏置 119.5 + 自适应 V 残差同轮计时。三种子各测 H8×2048/2049/4097/8193/32769 与 H7×73397/73408。10 次预热、5 轮轮换，长形状每轮 4 次完整调用。精度参考为每头 128 个 query 的 FP32 math SDPA。仿射候选和二次候选都保留 INT8 QK、E4M3 概率和 V、FP16 局部 PV、FP32 在线分子和分母。
+
+| 形状 | Sage/二次 | Sage/仿射固定 V | Sage/仿射自适应 V | 二次/仿射固定/仿射自适应双胜 |
+| --- | ---: | ---: | ---: | ---: |
+| H8×2048 | 1.043–1.060× | 1.067–1.090× | 1.062–1.085× | 3/3 · 3/3 · 3/3 |
+| H8×2049 | 0.506–0.946× | 0.945–1.066× | 0.942–1.053× | 0/3 · 1/3 · 2/3 |
+| H8×4097 | 0.995–1.037× | 1.058–1.072× | 1.017–1.057× | 2/3 · 1/3 · 1/3 |
+| H8×8193 | 0.972–0.983× | 1.004–1.029× | 0.996–1.031× | 0/3 · 2/3 · 1/3 |
+| H8×32769 | 0.975–0.982× | 1.004–1.019× | 1.011–1.018× | 0/3 · 1/3 · 1/3 |
+| H7×73397 | 0.969–0.974× | 1.012–1.014× | 1.011–1.011× | 0/3 · 0/3 · 0/3 |
+| H7×73408 | 0.975–0.983× | 1.013–1.018× | 1.009–1.014× | 0/3 · 0/3 · 0/3 |
+
+两种 73K 长度合计六组，二次路线的 L2 为 3.542%–3.584%，比同轮 Sage 低 0.314–0.344 个百分点。仿射固定 V 为 3.893%–3.951%，六组均高于 Sage，自适应 V 也没有反转胜负。BF16 Flash 的 73K L2 为 0.232%–0.234%，二次候选完整调用比 BF16 Flash 快 2.81–2.86×，仿射固定 V 快 2.93–2.96×。H8×2049 种子 314 的若干单轮延迟跳变，保留原始轮次。
+
+NCU 对 H7×73397 的同组准备数据测得二次到仿射的主核动态指令由 21.706B 降至 18.092B，其中 FMA 管线由 10.760B 降至 7.220B。两条路线均为 255 寄存器和约 1.99 活跃 warp/子分区。NCU 重放用于归因，速度表采用完整调用。均匀 attention 检查验证了长度 1024/1025/1087/1088 的残差均值和输出，VC 专项回归 19 项通过。逐种子结果、边界日志和原始 NCU 证据在 `build/xqt-vc-attention/r237/`。
+
+独立进程复测 H8×2049/4097 并补 H8×8192/32768 对齐。H8×2049 仿射自适应 V 双胜 3/3，速度比 1.002–1.053×，与初测合计 5/6。H8×4097 的二次路线再次双胜 2/3，合计 4/6。H8×8192 的两条仿射路线均双胜 3/3，固定 V 为 1.010–1.021×，相对 L2 低 0.014–0.022 个百分点。H8×32768 两条仿射路线均双胜 1/3，固定 V 的速度比为 1.005–1.030×。复测文件为同目录 `recheck-{1729,811,314}.json`。所有结果均来自显式探针，默认路线未调整。
+
+## R-238 · 短序列 V 量化与残差归约融合（SM89）
+
+在 RTX 4070 Ti SUPER 上固定 R-237 的 Q128/K64 主核、INT8 QK、E4M3 PV、逐通道固定 V 范围和残差补偿。沿用 V 转置、补齐与排列，把尺度统计、FP8 转换及残差计算的四个 Triton kernel 合为一个。种子 1729、811、314 各测 H8×1024/1025/2048/2049/3072/4096/4097/8192。以固定 SageAttention v2.2.0 默认 CUDA、强制 BF16 Flash SDPA 和同源原 VC 作为完整调用对照。每轮测 40 次默认流 eager 调用，预热 12 次、轮换 9 轮，取中位数。精度参照每头 128 个 query 的 FP32 math SDPA。
+
+FP8 码与尺度 24/24 逐位一致。残差的最大绝对差为 2.91e-10。部分最终 BF16 输出有位差，报告精度下的采样相对 L2 相同。仿射版 H8×1024 完整调用延迟降约 26%–27%，H8×1025 降约 24%–31%。H8×1024 仍为 BF16 Flash 的 0.83–0.86×。种子 1729 的 CUDA trace 显示，原仿射在 1024 的主核为 23.36 μs，V 准备 14.74 μs、其余准备 9.86 μs。BF16 Flash 只有一个 53.57 μs 主核。融合后 V 准备为 10.54 μs。H8×4096 的原仿射主核为 282.37 μs，GPU 准备活动合计为 67.14 μs。主核工作量随长度增长后，准备阶段占比下降。Trace 从 Chrome 事件过滤 GPU kernel 和 memcpy/memset，独立 CUDA event 中位数用于速度判定。证据在 `build/xqt-vc-attention/r238/`，以 `trace-kernels-1729.json` 作为归因汇总。
+
+## R-239 · 短序列 Q128/Q64 主核对照（SM89）
+
+固定 R-238 的 V 准备、K64、FP8 PV。对照原 Q128/每 warp 32 query、Q64/32 和 Q64/16，后二者在同一源码副本构建。三个种子各测 H8×1024/1025/2048/2049/3072/4096/4097。固定每 warp 32 个 query 时，二次和仿射路线从 Q128 改为 Q64 的 42 组完整输出逐位一致。仿射 Q64/32 在 H8×2049 达到 BF16 Flash 的 2.68–2.70×，对 Sage 双胜 3/3。H8×2048、4096、4097 保留同轮 Q128/32 的速度优势。每 warp 16 个 query 同时改变 Q 量化组，单独按 FP32 SDPA 评估。数据在 `build/xqt-vc-attention/r239/`。
+
+## R-240 · 直接从 BF16 V 生成主核消费的 FP8 布局（SM89）
+
+在 R-238 基础上，把转置、16-token 排列、尺度统计、FP8 转换和补偿归约放进单个 Triton kernel。每 CTA 处理 1、2 或 4 个通道。较宽分组的初次试跑触及共享内存上限，保存失败日志。三个种子各测 H8×1024/1025/2048/2049/3072/4096。三种分组的 54 组 FP8 码和尺度与原路线逐位一致。残差最大绝对差为 4.66e-10，最终 BF16 结果有位差，采样相对 L2 在报告精度下相同。4 通道版在 H8×1024/1025/2048/2049 的每个种子都快于 R-238 两阶段方案，H8×1024 同轮为 BF16 Flash 的 1.013–1.084×。3072 有一例完整调用比两阶段方案慢。源码、边界和逐轮数据在 `build/xqt-vc-attention/r240/`。
+
+## R-241 · 组合直接 V 准备与 Q64 的短序列复测（SM89）
+
+固定 R-240 的 4 通道 V 准备，交叉测试 R-239 的 Q64/32 和原 Q128/32，并比较二次与仿射 ExpCast。四个种子覆盖 H8×1024/1025/2048/2049/3072/4096。完整调用仍采用 R-238 的 eager 口径。表中加速为固定 BF16 Flash 的同轮延迟除以 VC 延迟，双胜以 Sage 速度和 FP32 math SDPA 相对 L2 判定。
+
+| 形状 | 候选 | VC 延迟（μs） | BF16 Flash/VC | 对 Sage 双胜 |
+| --- | --- | ---: | ---: | ---: |
+| H8×1024 | 仿射 Q128 | 64.8–70.0 | 0.94–1.11× | 4/4 |
+| H8×1025 | 仿射 Q128 | 67.4–74.7 | 1.68–1.74× | 4/4 |
+| H8×2048 | 仿射 Q128 | 106.6–123.4 | 1.88–2.01× | 4/4 |
+| H8×2049 | 仿射 Q64 | 112.6–124.5 | 2.81–2.90× | 4/4 |
+| H8×3072 | 二次 Q64 | 226.2–254.1 | 2.04–2.15× | 4/4 |
+| H8×4096 | 二次 Q64 | 375.4–412.4 | 2.24–2.32× | 4/4 |
+
+H8×2049 使用相同直接 V 准备时，Q128→Q64 的 trace 主核 103.68→69.12 μs。NCU 测得 136→264 个 CTA，每 CTA 128→64 线程，仍为每线程 255 registers，动态指令约 19.84M→20.17M，wave 指标 1.03→1.00。原 Q128 网格跨过一波，Q64 在测得的驻留条件下正好一波，结果与该形状的块调度边界相符。仿射的 Q64/Q128 在 24/24 组逐位一致。H2 的等权 attention 检查覆盖 1024/1025/2048/2049/4095/4096，包含全零 V 通道与其余偏移 V 通道。FP8 码与尺度逐位一致，残差通过 1e-7 绝对误差校验，输出通过与 BF16 V 的 FP32 均值比较。19 项默认 VC 回归通过。候选限显式探针，主要速度证据限已测 H8 BF16 D128 非因果输入。源码、命令、各轮 JSON、CUDA trace 和 NCU 在 `build/xqt-vc-attention/r241/`。
+
+补测种子 1729、811、314 的 H8×256/257/512/513/768/769。固定仿射 Q128 与直接 V 准备时，256–513 的 BF16 Flash/VC 比为 0.37–0.66×，768 为 1.008–1.039×，769 回到 0.785–0.801×。这一组对齐与尾块结果支持按实测形状选择路线。数据为同目录 `small-{1729,811,314}.json`。
+
+## R-242 · 短序列 K 均值与 V 准备、Q/K INT8 量化融合（SM89）
+
+固定 R-241 的 ExpCast 主核、V 的 FP8 范围与残差补偿。新路径用两个 Triton kernel。第一个在打包 V 的同时计算逐通道 K 均值，第二个在同一 grid 的不同 CTA 完成 Q 和 K INT8 量化。K 中心化保留 BF16 舍入，Q 和 K 各自沿用原来的分组。控制使用独立 K 均值、Q 量化、K 量化和直接 V 准备。另测仅合并 Q/K 量化和 8 warp 的 Q/K CTA。配对时每个形状使用同一个注意力主核。H8×2049 用仿射 Q64，H8×3072/4096 用二次 Q64，其他形状用仿射 Q128。
+
+RTX 4070 Ti SUPER，B1 H8 D128 非因果 BF16，种子 1729、811、314、2718。完整调用及准备阶段各测 9 轮，每轮 60 次，旋转调用顺序，使用默认流 CUDA events。完整调用预热 12 次。冻结 SageAttention v2.2.0 默认 CUDA 和强制 BF16 Flash SDPA 提供同轮对照。精度参照每头 128 个 query 的 FP32 math SDPA。12 个形状、四个种子，每条消融的 Q/K/V 码、尺度、K 均值、V 残差及最终 BF16 输出均与同轮控制逐位一致。4 warp 完全融合版在 48 组均比同轮 Sage 速度更快、相对 L2 更低。
+
+| 形状 | 准备控制（μs） | 两核准备（μs） | 完整调用控制（μs） | 完整调用融合（μs） | BF16 Flash / 融合 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H8×512 | 48.2–51.4 | 36.4–37.1 | 57.9–62.4 | 44.2–47.3 | 0.62–0.68× |
+| H8×768 | 49.7–52.7 | 36.0–39.4 | 62.3–65.3 | 45.8–51.1 | 1.24–1.51× |
+| H8×1024 | 53.2–58.5 | 36.0–38.6 | 63.3–69.9 | 46.0–50.1 | 1.23–1.33× |
+| H8×1025 | 54.3–58.4 | 36.5–42.1 | 67.5–78.3 | 57.1–58.0 | 2.03–2.13× |
+| H8×2048 | 55.3–58.6 | 36.3–40.6 | 105.9–114.8 | 102.3–106.9 | 2.06–2.14× |
+| H8×2049 | 55.7–63.0 | 37.2–39.5 | 112.7–127.3 | 111.8–123.4 | 2.90–2.99× |
+| H8×3072 | 55.9–61.9 | 45.1–53.9 | 239.3–257.8 | 236.8–262.3 | 2.03–2.14× |
+| H8×4096 | 61.4–70.4 | 61.2–67.3 | 377.1–388.6 | 386.0–412.1 | 2.17–2.25× |
+
+1024 的准备延迟下降 30.2%–36.6%，完整调用下降 21.5%–34.1%。2049 准备下降 33.1%–40.5%，完整调用由慢 0.4% 到快 5.0%。4096 的融合版在四个种子完整调用慢 2.4%–7.7%，该形状保留 R-241 准备路径。种子 1729 的 CUDA trace 中，512 的准备 GPU 活动由 4 次降至 2 次，合计 14.76→9.00 μs。1024 为 5 次降至 2 次，合计 16.68→14.03 μs。2049 的 GPU 准备活动合计约 27 μs。4096 的 GPU 准备活动合计从 46.13 μs 增至 76.18 μs。事件延迟和 trace 分别报告。
+
+实现见 `xqt/kernels/ops/_impl/triton/vc_attention_prepare_sm89.py`，显式探针入口为 `tools/benchmark_vc_attention_sm89_prepare.py`，使用本机已有 R-241 CUDA 构建。测试覆盖双 batch、对齐和尾块、带偏移 K 通道、全零 V 通道及 V 布局和残差。专项回归 22 项通过。跑法、原始数据和 trace 在 `build/xqt-vc-attention/r242/`。当前适用证据为所测 SM89 连续 BF16 D128 自注意力。R-242 通过显式准备探针使用。
+
+## R-243 · H8×512 的 `.so` 提交、CUDA stream 和 Graph 分解（SM89）
+
+在 RTX 4070 Ti SUPER 上，用 B1 H8 D128、长度 512 的连续 BF16 非因果自注意力对照 R-239 探针。取 PyTorch 调用者的 current CUDA stream，并把主核属性设置移到初始化。默认流 CUDA trace 中，旧、新 launcher 的 GPU kernel 均落在 stream 7，调用范围内没有设备或 stream 同步。空 pybind11 入口的 CPU 提交为 0.357 μs。旧、改用 current stream、改用 current stream 且每次设置属性的完整 eager 路线分别为 43.84、42.08、42.25 μs。这个对照只能定位默认流上的开销，不能用来推断其他 stream 上旧 launcher 的依赖语义。
+
+同轮 BF16 Flash SDPA 和新 VC 的完整 Graph 为 26.49、24.46 μs，VC 预打包输入的主核 Graph 为 15.05 μs。两边完整 Graph 都从 BF16 Q/K/V 开始，捕获和输入复制在计时外。更新固定地址内容后，回放与对应 eager 逐位相同。`build/xqt-vc-attention/r243/` 保留 CUDA trace、N=1…1024 的真实核和空核样本以及拟合。拟合分别测量单次入口开销、成批 CPU 提交和 Graph GPU 执行吞吐。主核耗时以 CUDA trace 和预打包主核的 Graph 计时为依据。
+
+## R-244 至 R-252 · 单核 BF16 准备与短序列主核（SM89）
+
+固定 H8×512。把 Q/K INT8 量化与 V 的 E4M3 打包、每通道尺度和量化残差放进一个准备 kernel。独立 CTA 完成各自的量化组，省掉 K 通道均值的跨 CTA 依赖。这版省略 K 中心化，带通道偏移的输入必须单独验精度。保留 ExpCast 和 FP32 累加。从 BF16 输入起的完整 Graph 先降到约 15 μs。R-251 使用 Q64/K128/W16，V FP8 范围为 1.75，主核 Graph 为 7.90–8.37 μs，完整 Graph 为 13.77–14.40 μs，同轮约 1.85–2.01× BF16 Flash。四组随机输入中一组超过 2×。
+
+逐 CTA 重复量化的单核 Triton 路线、native 准备、直接输出写回、主核内量化 Q 和 K256 均做了完整调用对照，未得到稳定超过最终 Q64/K128 路线的组合。对照源码、逐种子数据和计时脚本保存在 `build/xqt-vc-attention/r244/` 至 `r252/`。
+
+## R-253 至 R-256 · 合并独立 Q 量化组与主核消融（SM89）
+
+R-253/R-254 保留每组 Q 的独立尺度，将最多 16 个 Q 组并入一个 CTA。最终准备配置为 2 warp，每 CTA 负责 16 个 Q 组、1 个 K 组或 8 个 V 通道，Q/K/V 一次启动。十个种子中，完整 Graph 为 12.96–13.86 μs，相对 BF16 Flash 为 1.977–2.116×，6/10 超过 2×。在种子 1729 的同一 CUDA trace 中，准备 kernel 中位数从 5.101 降至 4.163 μs，主核为 6.714 μs。该 trace 用 CUDA runtime/driver correlation 关联两个 GPU kernel，准备 kernel 的提交来自 Triton driver API。
+
+R-255 的 K/V 双缓冲保持逐位一致，R-256 把旧在线分子的缩放并入 PV 写回并验证数值容差。两个变体的 Graph 完整调用结果随种子变化，未晋级。原始结果分别保存在 `build/xqt-vc-attention/r253/` 至 `r256/`。
+
+## R-257/R-258 · 复用 Q MMA fragment、2× 复测和 eager 工作区对照（SM89）
+
+在 R-254 的准备配置上预读四组 Q MMA fragment 到寄存器，跨四个 KV tile 复用。QK 累加顺序和准备 kernel 保持不变。硬件为 RTX 4070 Ti SUPER，PyTorch 2.14.0+cu130。固定官方 SageAttention v2.2.0 默认 CUDA 提交 `eb615cf6cf4d221338033340ee2de1c37fbdba4a`，二进制哈希与每组原始数据一起保存。BF16 速度基线强制使用 PyTorch Flash SDPA，精度参照完整 FP32 math SDPA。R-257 对每种子测 13 轮、每轮 320 次，旋转路线次序。R-258 采用独立进程重新捕获，测 19 轮、每轮 400 次，并把 Flash 后端选择移出计时区间。CUDA event 延迟和 CPU 提交分别记录。Graph 从 BF16 Q/K/V 计算到输出，图捕获和向固定地址复制输入在计时区间外。更新内容后验证回放与 eager 逐位相等。
+
+| 完整调用 | BF16 Flash（μs） | VC（μs） | 同轮 BF16 Flash / VC | 超过 2× |
+| --- | ---: | ---: | ---: | ---: |
+| R-257 Graph | 26.35–27.19 | 12.53–13.45 | 2.001–2.113× | 10/10 |
+| R-257 eager | 28.21–28.87 | 29.18–30.75 | 0.920–0.976× | 0/10 |
+| R-258 Graph | 26.71–26.96 | 12.59–13.29 | 2.017–2.140× | 6/6 |
+| R-258 eager，每次分配工作区 | 28.34–29.03 | 29.21–30.10 | 0.942–0.977× | 0/6 |
+| R-258 eager，复用工作区 | 28.34–29.03 | 16.70–20.31 | 1.407–1.698× | 0/6 |
+
+R-258 的复用工作区包含临时量化缓冲和 BF16 输出，测试在单 stream 上串行使用，输出地址随下一次调用复用。CPU 提交中位数范围由 26.72–27.56 μs 降到 14.09–14.60 μs。R-257 缓存 Q 版相对本轮无缓存控制在 6/10 个种子中更快，两版输出逐位相同。R-258 无缓存控制也有 6/6 超过 2×。种子 1729 的 R-257 CUDA trace 中，VC 缓存 Q 的准备核和主核中位数分别为 4.194 和 6.717 μs，BF16 Flash split-KV 和 combine 分别为 18.066 和 5.661 μs。NCU 中缓存 Q 将 shared load wavefronts 从 286747 降到 274812，LSU 指令从 123904 降到 122112，寄存器均为 255，活跃 warp 约 1.00。NCU 重放时间从 10.304 升到 10.400 μs。完整调用过线的主要证据来自单核准备与短 tile 的组合，Q 缓存属于收益随重复测量变化的局部调整。
+
+R-257 十个随机种子的相对 L2 为 VC 3.587%–3.666%、Sage 3.615%–3.717%、BF16 Flash 0.217%–0.219%。逐种子 VC 的 L2 均低于 Sage，eager 速度为 Sage 的 2.749–2.835×。零 Q/K 和常量 V 的三路误差均为零。R-258 向 K 注入固定逐通道线性偏移，幅度 0、0.5、1、2 时 VC 的精度胜数分别是 6/6、6/6、4/6、0/6。幅度 2 时 VC 为 3.679%–3.740%，Sage 为 3.616%–3.716%。精度响应与单核准备省去的 K 中心化一致。已验证的适用范围为连续 BF16、B1 H8 D128、长度 512、非因果自注意力和固定地址 Graph，同样形状的偏移分布需保留精度较高的路线。专项回归 22 项通过。显式探针、原始数据和计时脚本保存在 `build/xqt-vc-attention/r257/` 与 `r258/`。
+
+逐轮对照中，R-257 有 96/130 轮超过 2×，R-258 有 85/114 轮超过 2×。表格的胜数采用各测试进程的路线中位数。R-258 包含四个重复种子和两个新种子，两个最接近门槛的种子 99991、8675309 复测分别为 2.140×、2.017×。
+
+## R-259 · 单次原生提交现有准备核与注意力核（SM89）
+
+使用 R-257 的 Triton 准备 cubin、原生注意力主核和预分配工作区，通过一次 pybind11 入口分别在调用者的 current stream 提交这两个 kernel。工作区与普通 Python 复用路线都含 BF16 输出。四个独立进程各测 19 轮、每轮 400 次，同一轮轮转计时，Flash 后端在计时区间外固定。R-259 逐位验证准备的码、尺度、残差和最终 BF16 输出，并验证在固定地址更新 K 后回放结果。
+
+| 完整调用 | BF16 Flash（μs） | VC（μs） | 同轮 BF16 Flash / VC | 超过 2× |
+| --- | ---: | ---: | ---: | ---: |
+| eager，两次 Python 侧提交且复用工作区 | 28.14–28.73 | 15.98–18.36 | 1.565–1.790× | 0/4 |
+| eager，一次原生提交且复用工作区 | 28.14–28.73 | 14.47–16.32 | 1.733–1.976× | 0/4 |
+| Graph，一次原生入口捕获 | 26.34–26.94 | 12.77–13.04 | 2.024–2.110× | 4/4 |
+
+同工作区流程下，CPU 提交由 14.05–14.60 降至 7.09–7.27 μs。完整 eager 延迟改善约 8.6%–17.2%。种子 1729 的 CUDA trace 在单次原生入口范围内记录到每调用两个 GPU kernel，准备核与主核中位数为 4.10、6.56 μs，均在 stream 7，范围内未见设备或 stream 同步。Graph 的逐轮 2× 胜数为 60/76。
+
+此探针依赖已加载的 Triton 3.8.0 `CUfunction` 及其固定参数 ABI，工作区和 cubin 均绑定到测试 CUDA context。证据仅覆盖所测单 stream 的连续 BF16 B1 H8 D128 长度 512 非因果自注意力。偏移分布的精度边界与 R-258 相同。通过显式探针入口调用。源码、复现脚本、trace 和同轮逐轮数据保存在 `build/xqt-vc-attention/r259/`。22 项专项回归通过。
+
+## R-260 至 R-262 · 单核准备中的采样 K 中心化（SM89）
+
+每个 K 量化 CTA 使用同一组覆盖序列的采样行估计各通道均值，并从组内 K 减去超过阈值的估计量。每头的各 K 组使用相同中心。准备与主核各一次启动，保留原来的 Q/K INT8、V E4M3 和 ExpCast。沿用 R-257 形状、硬件、Sage 默认 CUDA 和 FP32 math SDPA。强制 BF16 Flash 后端，完整 Graph 从 BF16 Q/K/V 开始，每个输入分布和种子独立测 15 轮，每轮 400 次并旋转次序。无中心化的准备张量与原版逐位一致，每条 Graph 验证固定地址更新 K 后的计算结果与 eager 逐位一致。
+
+R-260 用二维采样归约与 BF16 重新舍入，8 行和 16 行版在四组幅度 2 偏移的 K 上均改善到低于 Sage 的相对 L2，各有 3/4 的完整 Graph 大于 2×。R-261 展开逐行取样并直接量化 FP32 减法结果。4 行版在随机及偏移输入上分别有 5/8、4/8 的相对 L2 低于 Sage。8 行版分别有 8/8、7/8，均为 7/8 的速度超过 2×。
+
+R-262 在同轮对照 R-261 的 8 行版与展开的 16 行版，使用相同的 0.5 中心化阈值，复测边界种子并加入留出种子。每个分布用 10 个种子。两列门槛分别为完整 Graph 速度超过 BF16 Flash 的 2× 和相对 L2 严格低于 Sage。原始逐轮结果可复核两项同时达标的计数。
+
+| 输入 | K 采样行数 | VC 完整 Graph（μs） | BF16 Flash / VC | 速度达标 | 精度达标 | 两项达标 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 随机 | 0 | 12.70–15.44 | 1.945–2.134× | 8/10 | 10/10 | 8/10 |
+| 随机 | 8 | 12.93–14.73 | 2.026–2.097× | 10/10 | 10/10 | 10/10 |
+| 随机 | 16 | 13.03–15.43 | 1.946–2.169× | 9/10 | 10/10 | 9/10 |
+| K 偏移幅度 2 | 0 | 13.12–14.92 | 1.992–2.132× | 9/10 | 0/10 | 0/10 |
+| K 偏移幅度 2 | 8 | 13.10–14.77 | 1.961–2.135× | 8/10 | 9/10 | 7/10 |
+| K 偏移幅度 2 | 16 | 13.11–15.07 | 1.939–2.130× | 9/10 | 10/10 | 9/10 |
+
+幅度 2 的偏移测试中，16 行版的相对 L2 为 3.593%–3.684%，Sage 为 3.616%–3.716%。种子 99991 的 16 行版为 1.939×，精度通过。8 行版在种子 2718 的精度落后 0.009 个百分点，与 R-261 一致。BF16 Flash 在这两种分布的相对 L2 约 0.217%–0.219%。采样只覆盖测试定义的偏移模式，个别行和分布变化会影响估计量。R-260 至 R-262 是固定 H8×512 的独立探针，脚本和逐种子数据保存在 `build/xqt-vc-attention/r260/` 至 `r262/`。
+
+R-262 的复现入口、补丁与逐种子中位数见 [`tools/vc_attention_sm89_512/`](../../../tools/vc_attention_sm89_512/README.md)。

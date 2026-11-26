@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Sequence
 
 import torch
@@ -73,7 +74,36 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="attention.vc_attention",
+        backend=KernelBackend.TVM_FFI,
+        target="xqt.kernels.ops._impl.cuda.vc_attention_sm89:vc_attention_forward_cuda",
+        capabilities=frozenset({CapabilityRequirement.cuda((8, 9), (8, 9))}),
+        format_signature=FormatSignature(
+            supported_dtypes=("float16", "bfloat16"),
+            description="Opt-in SM89 FP8 ExpCast attention on [B,H,S,128] tensors",
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.sage_attention_sm89",
+        backend=KernelBackend.TVM_FFI,
+        target="xqt.kernels.ops._impl.cuda.sage_attention_sm89:sage_attention_forward_cuda",
+        capabilities=frozenset({CapabilityRequirement.cuda((8, 9), (8, 9))}),
+        format_signature=FormatSignature(
+            supported_dtypes=("float16", "bfloat16"),
+            description="Opt-in SM89 INT8 QK / FP8 PV forward attention on [B,H,S,D]",
+        ),
+    )
+)
+
 __all__ = [
+    "sage_attention_sm89",
+    "build_vc_attention_library",
+    "vc_attention",
     "_fused_attention_torch",
     "fused_attention",
     "fused_attention_sage",
@@ -98,6 +128,57 @@ def fused_attention(
 
     return get_kernel("attention.fused_attention", KernelBackend.TORCH)(
         q, k, v, is_causal=is_causal
+    )
+
+
+def sage_attention_sm89(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    is_causal: bool = False,
+    scale: float | None = None,
+    smooth_k: bool = True,
+) -> torch.Tensor:
+    """Run SM89 INT8 QK / FP8 PV attention on contiguous FP16/BF16 [B,H,S,D].
+
+    Supports D64/D128 and GQA. Causal masks use SDPA's upper-left convention.
+    The native extension builds lazily using CUDA, CuTe and Apache TVM FFI.
+    """
+    from xqt.kernels.selector import get_kernel
+
+    return get_kernel("attention.sage_attention_sm89", KernelBackend.TVM_FFI)(
+        q, k, v, is_causal=is_causal, scale=scale, smooth_k=smooth_k
+    )
+
+
+def build_vc_attention_library(output: str | Path | None = None) -> Path:
+    """Build the SM89 VC Attention shared library using XQT's TVM FFI toolchain."""
+    from xqt.kernels.ops._impl.cuda.vc_attention_sm89 import (
+        build_vc_attention_library as build,
+    )
+
+    return build(output)
+
+
+def vc_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    is_causal: bool = False,
+    smooth_v: bool = False,
+    library: str | Path | None = None,
+) -> torch.Tensor:
+    """Run opt-in SM89 FP8 attention with ExpCast on FP16/BF16 [B,H,S,128].
+
+    ``smooth_v`` subtracts and restores contiguous block means. ``is_causal``
+    uses SDPA's upper-left mask. Omit ``library`` to build lazily from source.
+    """
+    from xqt.kernels.selector import get_kernel
+
+    return get_kernel("attention.vc_attention", KernelBackend.TVM_FFI)(
+        q, k, v, is_causal=is_causal, smooth_v=smooth_v, library=library
     )
 
 
